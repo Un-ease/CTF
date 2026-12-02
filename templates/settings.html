@@ -14,6 +14,14 @@
     </fieldset>
     <div class="settings-footer"><span>Make yourself at home.</span><button class="primary" type="submit">Save changes {{ icon('arrow') }}</button></div>
   </form>
+  <form id="twofa-form" class="card settings-form" data-enabled="{{ '1' if me.twofa_enabled else '0' }}">
+    <fieldset><legend>Two-step verification</legend>
+      <p class="field-hint">Add a 6-digit code from an authenticator app when you sign in.</p>
+      <p id="twofa-status">{{ 'Two-step verification is on for your account.' if me.twofa_enabled else 'Two-step verification is off.' }}</p>
+      <pre id="twofa-secret" hidden></pre>
+    </fieldset>
+    <div class="settings-footer"><span>Protect your account.</span><button class="primary" type="submit">{{ 'Turn off' if me.twofa_enabled else 'Turn on' }}</button></div>
+  </form>
   {% if me.role == 'admin' %}<a class="staff-shortcut card" href="/staff">{{ icon('shield') }}<span>Community desk<small>Review neighborhood reports</small></span>{{ icon('arrow') }}</a>{% endif %}
 </main>
 {% endblock %}

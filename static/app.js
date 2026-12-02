@@ -282,3 +282,19 @@ $$('.resolve-report').forEach(button => button.addEventListener('click', async (
   try { await api(`/api/staff/reports/${button.dataset.id}/resolve`, 'POST', {}); location.reload(); }
   catch (error) { toast(error.message); }
 }));
+onForm('#twofa-form', async form => {
+  const enabled = form.dataset.enabled === '1';
+  if (enabled) {
+    await api('/api/2fa/disable', 'POST', {});
+    toast('Two-step verification turned off.');
+    location.reload();
+    return;
+  }
+  const result = await api('/api/2fa/enable', 'POST', {});
+  form.dataset.enabled = '1';
+  $('#twofa-status').textContent = 'Two-step verification is on. Add this secret to your authenticator app:';
+  const secret = $('#twofa-secret');
+  secret.textContent = result.secret;
+  secret.hidden = false;
+  toast('Two-step verification turned on.');
+});

@@ -8,7 +8,8 @@ SCHEMA = """
 CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
  email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '',
  role TEXT NOT NULL DEFAULT 'member', location TEXT NOT NULL DEFAULT 'Northside',
- color TEXT NOT NULL DEFAULT 'lilac');
+ color TEXT NOT NULL DEFAULT 'lilac',
+ totp_secret TEXT, twofa_enabled INTEGER NOT NULL DEFAULT 0, reset_token TEXT);
 CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, body TEXT NOT NULL,
  visibility TEXT NOT NULL DEFAULT 'public', art TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE likes (user_id INTEGER, post_id INTEGER, PRIMARY KEY(user_id, post_id));
@@ -22,6 +23,25 @@ CREATE TABLE messages (id INTEGER PRIMARY KEY, conversation_id INTEGER, sender_i
  body TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE reports (id INTEGER PRIMARY KEY, post_id INTEGER, reason TEXT, status TEXT DEFAULT 'open');
 """
+
+
+def migrate(path):
+    """Idempotently add v2 user columns to an existing v1 database so an upgrade
+    does not crash. A full fixture (including Maya's 2FA enrollment) still needs
+    `flask --app app:create_app reset-db --yes`."""
+    if not Path(path).exists():
+        return
+    db = sqlite3.connect(path)
+    try:
+        existing = {row[1] for row in db.execute('PRAGMA table_info(users)')}
+        for column, ddl in [('totp_secret', 'totp_secret TEXT'),
+                            ('twofa_enabled', 'twofa_enabled INTEGER NOT NULL DEFAULT 0'),
+                            ('reset_token', 'reset_token TEXT')]:
+            if column not in existing:
+                db.execute(f'ALTER TABLE users ADD COLUMN {ddl}')
+        db.commit()
+    finally:
+        db.close()
 
 
 def get_db():
@@ -51,6 +71,9 @@ def seed(path):
     for username, name, email, password, bio, role, location, color in users:
         db.execute('INSERT INTO users (username,name,email,password,bio,role,location,color) VALUES (?,?,?,?,?,?,?,?)',
                    (username, name, email, generate_password_hash(password), bio, role, location, color))
+    # Maya has already enrolled in two-factor auth (fixed lab secret). Students
+    # practise the 2FA exercises against their own account or hers.
+    db.execute("UPDATE users SET twofa_enabled=1, totp_secret='JBSWY3DPEHPK3PXP' WHERE username='maya'")
     posts = [
         (2, 'A little corner of the studio, finally coming together. The afternoon light is doing most of the work. ☀️', 'public', 'studio'),
         (3, 'Saturday, no plans. Just a camera and the other side of town.\n\nA few frames from this morning’s walk.', 'public', 'walk'),

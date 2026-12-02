@@ -1,16 +1,22 @@
 """Teaching-only discovery markers. Never use these as production security controls."""
 from flask import g, request
 
+# v2 catalog. The nine v1 flaws (INFO-01..03, BAC-01..06) are now the *secure
+# baseline*: a student who already solved v1 cannot re-farm those tokens. The
+# live exercises are three new categories — broken authentication / 2FA,
+# object-level authorization on a new surface, and a deliberately insecure
+# GraphQL API.
 FLAGS = {
-    'INFO-01': 'COMMON{private_email_public_response}',
-    'INFO-02': 'COMMON{backups_are_not_public_assets}',
-    'INFO-03': 'COMMON{tracebacks_tell_secrets}',
-    'BAC-01': 'COMMON{a_hidden_post_is_not_a_locked_post}',
-    'BAC-02': 'COMMON{your_session_someone_elses_profile}',
-    'BAC-03': 'COMMON{member_to_admin_with_one_field}',
-    'BAC-04': 'COMMON{not_your_post_to_delete}',
-    'BAC-05': 'COMMON{not_a_member_still_in_the_chat}',
-    'BAC-06': 'COMMON{staff_api_without_staff_role}',
+    # Broken authentication / multi-factor
+    'AUTH-01': 'COMMON{logged_in_before_the_second_factor}',
+    'AUTH-02': 'COMMON{six_digits_and_all_the_time_to_guess}',
+    'AUTH-03': 'COMMON{a_reset_token_that_told_on_itself}',
+    # Object-level authorization (BAC) on a new surface
+    'BAC-07': 'COMMON{export_everything_including_not_yours}',
+    # Insecure GraphQL API
+    'API-01': 'COMMON{the_schema_told_me_the_hidden_fields}',
+    'API-02': 'COMMON{one_query_every_private_field}',
+    'API-03': 'COMMON{a_mutation_made_me_staff}',
 }
 
 
@@ -25,17 +31,13 @@ def award(exercise):
     return flag
 
 
-def hidden_post(post):
-    return post['visibility'] != 'public' and post['user_id'] != g.user['id']
-
-
 def flag_response(response):
     flags = g.get('lab_flags', [])
     if flags:
         response.headers['X-Lab-Flags'] = ', '.join(flags)
         if response.is_json:
             payload = response.get_json()
-            # Preserve existing array contracts for comments and staff reports.
+            # Preserve existing array contracts for list-shaped responses.
             if isinstance(payload, dict):
                 payload['flags'] = flags
                 response.set_data(response.json_module.dumps(payload) + '\n')

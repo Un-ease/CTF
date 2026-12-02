@@ -28,38 +28,49 @@ class CorrectnessTest(unittest.TestCase):
             csrf = session['csrf']
         return self.client.patch(path, json=data, headers={'X-CSRF-Token': csrf})
 
+    def admin_client(self):
+        admin = self.app.test_client()
+        admin.get('/login')
+        with admin.session_transaction() as session:
+            csrf = session['csrf']
+        admin.post('/login', data={'csrf': csrf, 'username': 'ellis', 'password': 'ellis-common-2026'})
+        return admin
+
     def test_profile_update_identifies_the_actual_target(self):
-        response = self.mutate('/api/users/2', {'name': 'Alex Morgan'})
+        response = self.mutate('/api/users/1', {'name': 'Alexa Morgan'})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['user']['id'], 2)
-        self.assertEqual(response.json['user']['username'], 'maya')
-        self.assertEqual(response.json['user']['name'], 'Alex Morgan')
+        self.assertEqual(response.json['user']['id'], 1)
+        self.assertEqual(response.json['user']['username'], 'alex')
+        self.assertEqual(response.json['user']['name'], 'Alexa Morgan')
         self.assertEqual(response.json['changed_fields'], ['name'])
-        self.assertNotIn('email', response.json['user'])
+        self.assertEqual(response.json['user']['email'], 'alex@common.test')
         self.assertNotIn('password', response.json['user'])
-        self.assertEqual(response.json['flags'], [FLAGS['BAC-02']])
-        self.assertEqual(self.client.get('/api/users/1').json['username'], 'alex')
-        self.assertEqual(self.client.get('/api/users/1').json['name'], 'Alex Morgan')
-        response = self.mutate('/api/users/2', {'name': 'Alex Morgan'})
-        self.assertEqual(response.json['changed_fields'], [])
         self.assertNotIn('flags', response.json)
+        response = self.mutate('/api/users/1', {'name': 'Alexa Morgan'})
+        self.assertEqual(response.json['changed_fields'], [])
         response = self.mutate('/api/users/1', {})
         self.assertEqual(response.json['user']['id'], 1)
         self.assertEqual(response.json['changed_fields'], [])
-        self.assertEqual(response.json['user']['email'], 'alex@common.test')
-        self.assertNotIn('password', response.json['user'])
 
-    def test_unknown_roles_and_malformed_emails_are_rejected(self):
-        for data in [{'role': ''}, {'role': 'administrator'}, {'email': '@'},
-                     {'email': 'a@@common.test'}, {'email': 'a b@common.test'}, {'email': 'a@'}]:
-            with self.subTest(data=data):
-                self.assertEqual(self.mutate('/api/users/1', data).status_code, 400)
-        self.assertEqual(self.client.get('/api/users/1').json['role'], 'member')
-        self.assertEqual(self.client.get('/api/users/1').json['email'], 'alex@common.test')
-        # Validation must not accidentally repair the intended privilege escalation.
+    def test_member_role_field_is_ignored_admin_role_is_validated(self):
+        # A member's role field is silently dropped, not applied.
         response = self.mutate('/api/users/1', {'role': 'admin'})
         self.assertEqual(response.status_code, 200)
-        self.assertIn(FLAGS['BAC-03'], response.json['flags'])
+        self.assertEqual(response.json['changed_fields'], [])
+        self.assertEqual(self.client.get('/api/users/1').json['role'], 'member')
+        # An admin may set roles, but unknown role values are rejected.
+        admin = self.admin_client()
+        with admin.session_transaction() as session:
+            csrf = session['csrf']
+        self.assertEqual(admin.patch('/api/users/3', json={'role': 'administrator'}, headers={'X-CSRF-Token': csrf}).status_code, 400)
+        self.assertEqual(admin.patch('/api/users/3', json={'role': 'admin'}, headers={'X-CSRF-Token': csrf}).status_code, 200)
+        self.assertEqual(self.client.get('/api/users/3').json['role'], 'admin')
+
+    def test_malformed_emails_are_rejected(self):
+        for data in [{'email': '@'}, {'email': 'a@@common.test'}, {'email': 'a b@common.test'}, {'email': 'a@'}]:
+            with self.subTest(data=data):
+                self.assertEqual(self.mutate('/api/users/1', data).status_code, 400)
+        self.assertEqual(self.client.get('/api/users/1').json['email'], 'alex@common.test')
 
     def test_profile_email_uniqueness_is_case_insensitive(self):
         response = self.mutate('/api/users/1', {'email': ' MAYA@COMMON.TEST '})
@@ -121,9 +132,8 @@ class CorrectnessTest(unittest.TestCase):
         self.assertEqual(self.mutate('/api/users/1', {'bio': 'Still works'}).status_code, 200)
 
     def test_comment_and_message_authors_have_stable_identity(self):
-        self.mutate('/api/users/4', {'name': 'Alex Morgan'})
         comment = self.client.get('/api/posts/1/comments').json[0]
-        self.assertEqual(comment['name'], 'Alex Morgan')
+        self.assertEqual(comment['name'], 'Nia Brooks')
         self.assertEqual(comment['user_id'], 4)
         self.assertEqual(comment['username'], 'nia')
         message = self.client.get('/api/conversations/1').json['messages'][0]
@@ -135,14 +145,12 @@ class CorrectnessTest(unittest.TestCase):
         self.assertIn(b'aria-hidden="true">AM</span>', self.client.get('/settings').data)
 
     def test_head_requests_do_not_award_content_disclosure_flags(self):
-        for path in ['/api/users/2', '/api/posts/7', '/posts/7', '/api/posts/7/comments',
-                     '/api/conversations/2', '/ops/common.env.bak', '/api/staff/reports',
-                     '/api/search?limit=banana']:
+        for path in ['/api/users/2/export', '/api/users/2']:
             with self.subTest(path=path):
                 response = self.client.head(path)
                 self.assertEqual(response.data, b'')
                 self.assertNotIn('X-Lab-Flags', response.headers)
-        self.assertEqual(self.client.get('/api/users/2').json['flags'], [FLAGS['INFO-01']])
+        self.assertEqual(self.client.get('/api/users/2/export').headers['X-Lab-Flags'], FLAGS['BAC-07'])
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 
 A fictional neighborhood social network for an evolving web-security classroom. Ordinary app on the surface; deliberately broken trust boundaries underneath. No challenge menu or advance solutions in the UI; beginner discovery flags appear when a teaching flaw is exercised.
 
-**Run only as an isolated lab.** Do not put it directly on the public internet, connect real services, reuse real credentials, or store real personal data. The operational-artifact route deliberately exposes the app's real *lab-only* session signing key. Instructor documentation is not served by Flask and is excluded from the container image.
+**Run only as an isolated lab.** Do not put it directly on the public internet, connect real services, reuse real credentials, or store real personal data. Instructor documentation is not served by Flask and is excluded from the container image.
 
 ## Run locally
 
@@ -26,7 +26,7 @@ docker compose up --build -d --wait
 
 Open **http://127.0.0.1:15000**. Use `docker-compose` instead if your machine has the standalone Compose executable. Set `LAB_PORT` to choose another host port.
 
-The application has **no published port** and stays on an internal-only network. An unprivileged, read-only NGINX proxy publishes `127.0.0.1:15000`, preserving cookies, diagnostic responses, and flag headers. It waits for the application health check and re-resolves the backend after container replacement. Only the proxy also joins the ingress bridge; the vulnerable backend has no direct egress. Gunicorn runs without an interactive debugger. Both containers drop capabilities and have resource limits.
+The application has **no published port** and stays on an internal-only network. An unprivileged, read-only NGINX proxy publishes `127.0.0.1:15000`, preserving cookies and flag headers. It waits for the application health check and re-resolves the backend after container replacement. Only the proxy also joins the ingress bridge; the vulnerable backend has no direct egress. Gunicorn runs without an interactive debugger. Both containers drop capabilities and have resource limits.
 
 This avoids macOS AirPlay's port 5000 and Docker configurations that do not activate published ports for internal-only containers. It does not affect other applications on ports 443 or 8799.
 
@@ -58,7 +58,7 @@ For Tailscale, use **Serve**, not Funnel:
 tailscale serve --bg --https=8443 http://127.0.0.1:15000
 ```
 
-Share the HTTPS URL printed by Tailscale only with approved tailnet users. Restrict student access to the lab's port; sharing a host that already serves other applications must not grant access to those applications. A dedicated lab node is preferable. Do not add a gateway that rewrites the app's session cookie or strips the diagnostic responses: those are teaching surfaces. Use one instance per student/group when possible, since destructive authorization exercises affect shared data.
+Share the HTTPS URL printed by Tailscale only with approved tailnet users. Restrict student access to the lab's port; sharing a host that already serves other applications must not grant access to those applications. A dedicated lab node is preferable. Do not add a gateway that rewrites the app's session cookie or strips the `X-Lab-Flags` header: those are teaching surfaces. Use one instance per student/group when possible, since destructive authorization exercises affect shared data.
 
 ## Reset
 
@@ -80,9 +80,9 @@ This deletes **all** registrations and edits. Existing browser sessions remain v
 
 ## Beginner flags
 
-There are **9 discovery flags** in `COMMON{...}` format. Successful exploit responses expose them through a **Flag found** banner, JSON `flags`, plain-text artifacts, or the `X-Lab-Flags` response header. Normal account activity does not award exploit flags. There is no saved scoreboard; students should record each flag with a reproducible request and impact explanation.
+There are **7 discovery flags** in `COMMON{...}` format, across broken authentication / two-step verification, object-level authorization (account export), and an insecure GraphQL API. The nine flaws from the earlier edition are fixed and now form the secure baseline. Successful exploit responses expose flags through a **Flag found** banner, JSON `flags`, or the `X-Lab-Flags` response header. Normal account activity does not award exploit flags. AUTH-01 is awarded only when a pending-2FA session receives a successful protected response; public, missing, or forbidden routes do not count. There is no saved scoreboard; students should record each flag with a reproducible request and impact explanation.
 
-Share [`STUDENT.md`](STUDENT.md) as the learner handout. The private flag answer key and precise conditions are in [`instructor/guide.md`](instructor/guide.md). Flags are static teaching feedback, not anti-cheat proof. Each graded exercise has a documented real-world analogue in [`instructor/real-world-cases.md`](instructor/real-world-cases.md), with explicit differences from the original case. `robots.txt` and health metadata are ungraded recon clues, not stand-alone exploits.
+Share [`STUDENT.md`](STUDENT.md) as the learner handout. The private flag answer key and precise conditions are in [`instructor/guide.md`](instructor/guide.md). Flags are static teaching feedback, not anti-cheat proof. Each graded exercise has a documented real-world vulnerability class in [`instructor/real-world-cases.md`](instructor/real-world-cases.md), with explicit differences from the original. `robots.txt` and health metadata are ungraded recon clues, not stand-alone exploits.
 
 ## What works
 
@@ -104,7 +104,7 @@ Normal browsing fetches `/api/posts` (or `?tab=saved`), `/api/users?q=...`, `/ap
 
 Every post has an Open post link, including your own posts on profile timelines. Click **Message** on another profile to create or reopen a two-person conversation via `POST /api/conversations` with `{"user_id": 2}` (session CSRF header required), then read/reply through `/api/conversations/:id`. No database reset or schema migration is needed.
 
-User collections exclude email/password fields. The intentionally overexposing single-user API remains a teaching flaw: visiting another member's profile exposes INFO-01 in its GET response's JSON and header, but passive profile loading does not automatically display the discovery banner. Students can find the leak by inspecting network traffic. Conversation lists only contain your threads; the intentionally unauthorized direct-read exercise remains intact.
+User collections exclude email/password fields. The GraphQL API is the intentionally insecure v2 surface: introspection exposes its private fields, and selected private fields on another account can be queried through `user(id: ...)` or `users`. Passive profile loading does not automatically display a discovery banner. Conversation lists only contain your threads. The old unauthorized direct-read exercise is fixed.
 
 ## Identity and shared lab data
 
@@ -112,7 +112,7 @@ User collections exclude email/password fields. The intentionally overexposing s
 
 Profile PATCH responses include the actual updated `user` and `changed_fields`. The UI only refreshes the signed-in identity when the returned target matches it; it explicitly warns when a different account was changed. Owner update responses also return the saved email, but another account's update response does not add a new email leak. Display-name changes never change usernames or account IDs.
 
-Use one instance per student/group. Profile edits, role changes, and deletions persist and can affect other learners sharing an instance. BAC-04 is awarded in the DELETE response's JSON `flags` and `X-Lab-Flags` header only when a non-admin deletes someone else's existing post. If you already promoted your account to admin, use a fresh member account or change your own role back to `member` before testing; do not reset shared lab data. Successful deletes identify the actual target in `deleted_post` so an intercepted request does not remove the wrong card from the UI. Code updates do not restore altered names or roles. The Python entry point and container deployment use separate databases by default; make sure you are inspecting the same instance. Reset only when you intentionally want to destroy lab data.
+Use one instance per student/group. Profile edits, role changes, password resets, 2FA enrollment, and deletions persist and can affect other learners sharing an instance. If you escalate your account to admin (via the GraphQL mutation exercise), use a fresh member account or change your role back to `member` before testing other exercises; do not reset shared lab data. Successful deletes identify the actual target in `deleted_post` so an intercepted request does not remove the wrong card from the UI. Code updates do not restore altered names or roles. The Python entry point and container deployment use separate databases by default; make sure you are inspecting the same instance. Existing databases receive the v2 user-column migration automatically; reset only when you intentionally want to destroy lab data.
 
 ## Verify
 
@@ -132,7 +132,8 @@ The browser test uses temporary storage, checks real interactions, keyboard skip
 
 ## Extend
 
-- `app.py`: routes, sessions, authorization decisions, diagnostic handling
+- `app.py`: routes, sessions, authentication/2FA, authorization decisions
+- `labapi.py`: lab-only TOTP and the deliberately insecure GraphQL API
 - `db.py`: schema and repeatable fixtures
 - `lab.py`: discovery flag definitions and response formatting
 - `templates/`, `static/`: normal student-facing application
@@ -143,4 +144,4 @@ The browser test uses temporary storage, checks real interactions, keyboard skip
 - `instructor/guide.md`: exercise catalog and answer key
 - `instructor/real-world-cases.md`: verified historical sources, scope differences, and evaluation criteria
 
-For each new bug: document a real-world source and its scope first, add a believable feature, choose one broken trust boundary, add fictional evidence to the fixtures, document reproduction/impact/fix privately, and write a test proving the bug exists. Recreate the database after schema changes; this first version has no migrations.
+For each new bug: document a real-world source and its scope first, add a believable feature, choose one broken trust boundary, add fictional evidence to the fixtures, document reproduction/impact/fix privately, and write a test proving the bug exists. Add an idempotent migration for schema changes and reset fixtures when new seeded data is required.

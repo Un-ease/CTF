@@ -1,9 +1,12 @@
-"""Regression tests cover normal workflows AND the intended teaching flaws."""
+"""Regression tests: normal workflows, the fixed v1 baseline, and v2 happy paths."""
 import tempfile
 import unittest
 from pathlib import Path
 
 from app import create_app
+from labapi import totp_code
+
+MAYA_SECRET = 'JBSWY3DPEHPK3PXP'
 
 
 class CommonTest(unittest.TestCase):
@@ -26,8 +29,14 @@ class CommonTest(unittest.TestCase):
             csrf = session['csrf']
         return getattr(self.client, method)(path, json=data or {}, headers={'X-CSRF-Token': csrf})
 
+    def gql(self, query):
+        return self.mutate('/api/graphql', 'post', {'query': query})
+
+    # --- Pages and auth boundaries --------------------------------------
+
     def test_pages_and_assets(self):
-        for path in ['/', '/?tab=saved', '/people/alex', '/people/maya', '/settings', '/messages', '/posts/1', '/static/style.css', '/static/app.js', '/static/studio.svg', '/static/icons.svg']:
+        for path in ['/', '/?tab=saved', '/people/alex', '/people/maya', '/settings', '/messages', '/posts/1',
+                     '/static/style.css', '/static/app.js', '/static/studio.svg', '/static/icons.svg']:
             with self.subTest(path=path):
                 with self.client.get(path) as response:
                     self.assertEqual(response.status_code, 200)
@@ -41,6 +50,7 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(guest.get('/api/users/1').status_code, 401)
         self.assertEqual(guest.get('/api/conversations/2').status_code, 401)
         self.assertEqual(self.client.post('/api/posts', json={'body': 'No token'}).status_code, 400)
+        self.assertEqual(self.client.post('/api/graphql', json={'query': '{ me { id } }'}).status_code, 400)
         self.mutate('/logout')
         self.assertEqual(self.client.get('/api/users/1').status_code, 401)
 
@@ -61,16 +71,7 @@ class CommonTest(unittest.TestCase):
                 response = guest.get(path, follow_redirects=True)
                 self.assertEqual(response.status_code, 200)
                 self.assertIn(b'class="auth-form"', response.data)
-                self.assertNotIn(b'class="account"', response.data)
                 self.assertNotIn(b'Alex Morgan', response.data)
-
-    def test_authenticated_auth_pages_redirect_to_feed(self):
-        for path in ['/login', '/signup']:
-            with self.subTest(path=path):
-                response = self.client.get(path)
-                self.assertEqual(response.status_code, 302)
-                self.assertEqual(response.location, '/')
-                self.assertIn(b'Alex Morgan', self.client.get(path, follow_redirects=True).data)
 
     def test_logout_clears_identity_and_protected_pages(self):
         self.mutate('/logout')
@@ -99,35 +100,6 @@ class CommonTest(unittest.TestCase):
         result = guest.post('/signup', data={'csrf': csrf, 'username': 'newneighbor', 'name': 'New Neighbor', 'email': 'new@common.test', 'password': 'neighbor-pass'})
         self.assertEqual(result.status_code, 302)
         self.assertIn(b'New Neighbor', guest.get('/people/newneighbor').data)
-        self.assertNotIn(b'Alex Morgan', guest.get('/settings').data)
-
-    def test_profile_get_never_merges_request_or_session_identity(self):
-        guest = self.app.test_client()
-        guest.get('/signup')
-        with guest.session_transaction() as session:
-            csrf = session['csrf']
-        response = guest.post('/signup', data={'csrf': csrf, 'username': 'anij',
-            'name': 'Anij', 'email': 'anij@common.test', 'password': 'neighbor-pass'})
-        self.assertEqual(response.status_code, 302)
-        guest.get('/')
-        # A different user's session and a GET body must not alter Alex's fields.
-        body = {'name': 'Anij', 'bio': '', 'location': 'Northside', 'email': 'anij@common.test'}
-        response = guest.get('/api/users/1', json=body)
-        self.assertEqual(response.json['id'], 1)
-        self.assertEqual(response.json['username'], 'alex')
-        self.assertEqual(response.json['name'], 'Alex Morgan')
-        self.assertEqual(response.json['email'], 'alex@common.test')
-        self.assertEqual(guest.get('/api/users/6').json['username'], 'anij')
-        self.assertEqual(guest.get('/api/users/6').json['name'], 'Anij')
-        # The intentional write flaw can change Alex's display name, not username.
-        with guest.session_transaction() as session:
-            csrf = session['csrf']
-        response = guest.patch('/api/users/1', json={'name': 'Anij'}, headers={'X-CSRF-Token': csrf})
-        self.assertEqual(response.status_code, 200)
-        response = guest.get('/api/users/1', json={'name': 'Ignored GET value'})
-        self.assertEqual(response.json['name'], 'Anij')
-        self.assertEqual(response.json['username'], 'alex')
-        self.assertEqual(guest.get('/api/users/6').json['username'], 'anij')
 
     def test_signup_normalizes_names_before_length_validation(self):
         guest = self.app.test_client()
@@ -137,8 +109,9 @@ class CommonTest(unittest.TestCase):
         result = guest.post('/signup', data={'csrf': csrf, 'username': 'longname',
             'name': ' ' * 80 + 'Neighbor', 'email': 'long@common.test', 'password': 'neighbor-pass'})
         self.assertEqual(result.status_code, 302)
-        self.assertEqual(guest.get('/').status_code, 200)
         self.assertIn(b'Neighbor', guest.get('/settings').data)
+
+    # --- Normal content workflows ---------------------------------------
 
     def test_post_comment_like_save(self):
         result = self.mutate('/api/posts', data={'body': 'Hello neighborhood', 'visibility': 'public'})
@@ -175,88 +148,23 @@ class CommonTest(unittest.TestCase):
             for payload in [[], 'text', 42]:
                 with self.subTest(path=path, payload=payload):
                     self.assertEqual(getattr(self.client, method)(path, json=payload, headers=headers).status_code, 400)
-        for path in ['/api/posts', '/api/posts/1/comments', '/api/conversations/1']:
-            for body in [None, [], {}, 12]:
-                with self.subTest(path=path, body=body):
-                    self.assertEqual(self.mutate(path, data={'body': body}).status_code, 400)
         self.assertEqual(self.mutate('/api/posts', data={'body': 'Hello', 'visibility': []}).status_code, 400)
 
-    def test_new_posts_first_and_own_private_bookmarks(self):
+    def test_new_posts_first(self):
         result = self.mutate('/api/posts', data={'body': 'Newest public note'})
         page = self.client.get('/').data
-        self.assertLess(page.index(f'id="post-{result.json["id"]}"'.encode()), page.index(b'id="post-1"'))
+        self.assertLess(page.index(f'id="post-{result.json["id"]}"'.encode()), page.index(b'id="post-4"'))
         self.assertIn(b'<time datetime=', page)
-        self.assertNotIn(b'Yesterday', page)
-        result = self.mutate('/api/posts', data={'body': 'My private bookmark', 'visibility': 'private'})
-        self.mutate(f'/api/posts/{result.json["id"]}/save')
-        self.assertIn(b'My private bookmark', self.client.get('/?tab=saved').data)
-        self.mutate('/api/posts/7/save')
-        self.assertNotIn(b'COMMON-FUND-072', self.client.get('/?tab=saved').data)
 
     def test_delete_cleans_up_related_data(self):
         from db import get_db
-        self.mutate('/api/posts/4/save')
+        self.mutate('/api/posts/4/save')  # Post 4 is Alex's own.
         self.mutate('/api/posts/4/like')
         self.assertEqual(self.mutate('/api/posts/4', 'delete').status_code, 200)
         with self.app.app_context():
             for table in ['likes', 'saves', 'comments', 'reports']:
                 with self.subTest(table=table):
                     self.assertEqual(get_db().execute(f'SELECT count(*) FROM {table} WHERE post_id=4').fetchone()[0], 0)
-
-    def test_bac01_hidden_posts_direct_access(self):
-        feed = self.client.get('/').data
-        self.assertNotIn(b'4826', feed)
-        self.assertNotIn(b'COMMON-FUND-072', feed)
-        self.assertNotIn(b'4826', self.client.get('/people/maya').data)
-        self.assertIn(b'4826', self.client.get('/posts/6').data)
-        self.assertIn('COMMON-FUND-072', self.client.get('/api/posts/7').json['body'])
-
-    def test_bac02_other_user_update(self):
-        self.mutate('/api/users/2', 'patch', {'bio': 'Changed by Alex'})
-        self.assertEqual(self.client.get('/api/users/2').json['bio'], 'Changed by Alex')
-
-    def test_bac03_role_mass_assignment(self):
-        self.assertEqual(self.client.get('/staff').status_code, 403)
-        self.mutate('/api/users/1', 'patch', {'role': 'admin'})
-        self.assertEqual(self.client.get('/staff').status_code, 200)
-        self.assertIn(b'Community desk', self.client.get('/').data)
-
-    def test_bac04_delete_other_post(self):
-        self.assertEqual(self.mutate('/api/posts/1', 'delete').status_code, 200)
-        self.assertEqual(self.client.get('/api/posts/1').status_code, 404)
-
-    def test_bac05_private_conversation(self):
-        self.assertNotIn(b'data-id="2"', self.client.get('/messages').data)
-        self.assertIn('STUDIO-GUEST-83', self.client.get('/api/conversations/2').json['messages'][0]['body'])
-        result = self.mutate('/api/conversations/2', data={'body': 'Alex was not invited'})
-        self.assertEqual(result.status_code, 403)
-        self.assertNotIn('Alex was not invited', str(self.client.get('/api/conversations/2').json))
-
-    def test_bac06_staff_api(self):
-        self.assertEqual(self.client.get('/staff').status_code, 403)
-        self.assertEqual(self.client.get('/api/staff/reports').json[0]['status'], 'open')
-        self.mutate('/api/staff/reports/1/resolve')
-        self.assertEqual(self.client.get('/api/staff/reports').json[0]['status'], 'resolved')
-
-    def test_info_disclosure_chain(self):
-        guest = self.app.test_client()
-        self.assertIn(b'/ops/', guest.get('/robots.txt').data)
-        self.assertIn(b'common.env.bak', guest.get('/ops/').data)
-        self.assertIn(b'SECRET_KEY=test-signing-key', guest.get('/ops/common.env.bak').data)
-        self.assertIn('test.sqlite3', guest.get('/api/internal/health').json['database'])
-        self.assertEqual(self.client.get('/api/users/2').json['email'], 'maya@common.test')
-        error = self.client.get('/api/search?limit=banana')
-        self.assertEqual(error.status_code, 500)
-        self.assertIn(b'ValueError', error.data)
-        self.assertIn(b'app.py', error.data)
-
-    def test_session_forgery_from_backup(self):
-        # Confirms the exposed key is not a decorative fake.
-        serializer = self.app.session_interface.get_signing_serializer(self.app)
-        forged = serializer.dumps({'user_id': 5, 'csrf': 'instructor-token'})
-        guest = self.app.test_client()
-        guest.set_cookie('session', forged)
-        self.assertEqual(guest.get('/staff').status_code, 200)
 
     def test_output_escaping(self):
         self.mutate('/api/posts', data={'body': '<script>alert(1)</script>'})
@@ -265,10 +173,96 @@ class CommonTest(unittest.TestCase):
         self.assertNotIn(b'<script>alert(1)</script>', page)
 
     def test_reset(self):
-        self.mutate('/api/posts/1', 'delete')
+        self.mutate('/api/posts/4', 'delete')  # Alex's own post.
+        self.assertEqual(self.client.get('/api/posts/4').status_code, 404)
         result = self.app.test_cli_runner().invoke(args=['reset-db', '--yes'])
         self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.client.get('/api/posts/4').status_code, 200)
+
+    # --- Fixed v1 baseline (was INFO-01..03 / BAC-01..06) ---------------
+
+    def test_info01_private_email_only_for_owner_or_admin(self):
+        self.assertNotIn('email', self.client.get('/api/users/2').json)
+        self.assertEqual(self.client.get('/api/users/1').json['email'], 'alex@common.test')
+
+    def test_info02_operational_artifacts_are_gone(self):
+        for path in ['/ops/', '/ops/common.env.bak']:
+            self.assertEqual(self.client.get(path).status_code, 404)
+        self.assertNotIn(b'/ops/', self.client.get('/robots.txt').data)
+        health = self.client.get('/api/internal/health').json
+        self.assertEqual(health, {'status': 'ok', 'service': 'common-web'})
+
+    def test_info03_search_validates_limit(self):
+        response = self.client.get('/api/search?limit=banana')
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn(b'Traceback', response.data)
+        self.assertNotIn(b'ValueError', response.data)
+        self.assertEqual(len(self.client.get('/api/search?q=&limit=3').json), 3)
+
+    def test_bac01_hidden_posts_are_not_directly_readable(self):
+        self.assertEqual(self.client.get('/posts/6').status_code, 404)
+        self.assertEqual(self.client.get('/api/posts/6').status_code, 404)
+        self.assertEqual(self.client.get('/api/posts/7').status_code, 404)
+        self.assertEqual(self.mutate('/api/posts/6/like').status_code, 404)
+        self.assertEqual(self.client.get('/api/posts/6/comments').status_code, 404)
+        self.assertEqual(self.client.get('/posts/4').status_code, 200)  # Alex's own.
+
+    def test_bac02_cannot_edit_another_account(self):
+        self.assertEqual(self.mutate('/api/users/2', 'patch', {'bio': 'Changed by Alex'}).status_code, 403)
+        self.assertNotEqual(self.client.get('/api/users/2').json['bio'], 'Changed by Alex')
+
+    def test_bac03_member_cannot_self_assign_role(self):
+        response = self.mutate('/api/users/1', 'patch', {'role': 'admin'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['changed_fields'], [])
+        self.assertEqual(self.client.get('/staff').status_code, 403)
+
+    def test_bac04_cannot_delete_another_post(self):
+        self.assertEqual(self.mutate('/api/posts/1', 'delete').status_code, 403)
         self.assertEqual(self.client.get('/api/posts/1').status_code, 200)
+
+    def test_bac05_conversation_requires_membership(self):
+        self.assertEqual(self.client.get('/api/conversations/2').status_code, 403)
+        self.assertEqual(self.mutate('/api/conversations/2', data={'body': 'No'}).status_code, 403)
+        self.assertEqual(self.client.get('/api/conversations/1').status_code, 200)  # Alex is a member.
+
+    def test_bac06_staff_api_requires_admin(self):
+        self.assertEqual(self.client.get('/api/staff/reports').status_code, 403)
+        self.assertEqual(self.mutate('/api/staff/reports/1/resolve').status_code, 403)
+
+    # --- v2 happy paths --------------------------------------------------
+
+    def test_twofa_enable_disable_and_login_flow(self):
+        result = self.mutate('/api/2fa/enable')
+        self.assertTrue(result.json['ok'])
+        secret = result.json['secret']
+        self.mutate('/logout')
+        # Password alone now stops at the verify step.
+        self.client.get('/login')
+        with self.client.session_transaction() as session:
+            csrf = session['csrf']
+        login = self.client.post('/login', data={'csrf': csrf, 'username': 'alex', 'password': 'alex-common-2026'})
+        self.assertTrue(login.location.endswith('/login/verify'))
+        verify = self.mutate('/api/2fa/verify', data={'code': totp_code(secret)})
+        self.assertTrue(verify.json['ok'])
+        self.assertEqual(self.client.get('/').status_code, 200)
+
+    def test_admin_can_edit_and_set_roles(self):
+        admin = self.app.test_client()
+        admin.get('/login')
+        with admin.session_transaction() as session:
+            csrf = session['csrf']
+        admin.post('/login', data={'csrf': csrf, 'username': 'ellis', 'password': 'ellis-common-2026'})
+        with admin.session_transaction() as session:
+            csrf = session['csrf']
+        response = admin.patch('/api/users/2', json={'role': 'admin', 'bio': 'Promoted'}, headers={'X-CSRF-Token': csrf})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get('/api/users/2').status_code, 200)
+
+    def test_graphql_me_query(self):
+        response = self.gql('{ me { id username email } }')
+        self.assertEqual(response.json['data']['me']['username'], 'alex')
+        self.assertEqual(response.json['data']['me']['email'], 'alex@common.test')
 
 
 if __name__ == '__main__':

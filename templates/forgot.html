@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>Reset your password — Common</title>
+  <link rel="icon" href="{{ url_for('static', filename='mark.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<main class="auth-layout">
+  <section class="auth-form-wrap">
+    <form id="forgot-form" class="auth-form">
+      <span class="eyebrow">FORGOT YOUR PASSWORD?</span>
+      <h2>Let’s get you back in.</h2>
+      <p>Enter your username and we’ll start a reset.</p>
+      <div class="form-error" role="alert" id="forgot-error" hidden></div>
+      <label>Username<input id="forgot-username" name="username" autocomplete="username" required></label>
+      <button class="primary" type="submit">Send reset link <span>→</span></button>
+      <div class="auth-switch">Remembered it? <a href="/login">Sign in →</a></div>
+    </form>
+    <form id="reset-form" class="auth-form" hidden>
+      <span class="eyebrow">CHECK YOUR INBOX</span>
+      <h2>Choose a new password.</h2>
+      <p id="reset-hint">Enter the reset token from your email and a new password.</p>
+      <div class="form-error" role="alert" id="reset-error" hidden></div>
+      <label>Reset token<input id="reset-token" name="token" required></label>
+      <label>New password<input id="reset-password" name="password" type="password" minlength="8" required></label>
+      <button class="primary" type="submit">Set new password <span>→</span></button>
+    </form>
+  </section>
+</main>
+<script>
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+const api = (path, body) => fetch(path, {
+  method: 'POST',
+  headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+  body: JSON.stringify(body),
+}).then(async response => ({response, result: await response.json().catch(() => ({}))}));
+
+let currentUsername = '';
+document.getElementById('forgot-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const error = document.getElementById('forgot-error'); error.hidden = true;
+  currentUsername = document.getElementById('forgot-username').value.trim();
+  const {result} = await api('/api/password/forgot', {username: currentUsername});
+  document.getElementById('forgot-form').hidden = true;
+  const reset = document.getElementById('reset-form'); reset.hidden = false;
+  // The server returns the token directly — a deliberate teaching flaw.
+  if (result.debug_reset_token) {
+    document.getElementById('reset-token').value = result.debug_reset_token;
+    document.getElementById('reset-hint').textContent = 'A reset token was issued for this account.';
+  }
+});
+document.getElementById('reset-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const error = document.getElementById('reset-error'); error.hidden = true;
+  const {response, result} = await api('/api/password/reset', {
+    username: currentUsername,
+    token: document.getElementById('reset-token').value.trim(),
+    password: document.getElementById('reset-password').value,
+  });
+  if (response.ok) { location.assign('/login'); return; }
+  error.textContent = result.error || 'That reset link is invalid or has expired.';
+  error.hidden = false;
+});
+</script>
+</body>
+</html>

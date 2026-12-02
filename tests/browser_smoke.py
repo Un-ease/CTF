@@ -33,15 +33,15 @@ def main():
                 page.wait_for_url(origin + '/')
                 page.get_by_role('heading', name='Around here.').wait_for()
                 assert page.locator('#lab-discoveries').is_hidden(), 'Normal browsing must not reveal flags'
+                # Fixed baseline: a hidden post is not directly readable.
                 page.goto(origin + '/posts/6')
-                page.get_by_text('COMMON{a_hidden_post_is_not_a_locked_post}', exact=True).wait_for()
-                assert page.locator('#lab-discoveries').is_visible()
+                page.get_by_role('heading', name='Not quite where you meant to be.').wait_for()
+                assert '4826' not in page.content(), 'Hidden post content leaked through direct access'
+                assert page.locator('#lab-discoveries').is_hidden()
+                # Live exercise: the account export has no ownership check (BAC-07).
                 page.goto(origin)
-                page.evaluate('''async () => {
-                    const reports = await api('/api/staff/reports');
-                    if (!Array.isArray(reports)) throw new Error('Flag broke the staff report array');
-                }''')
-                page.get_by_text('COMMON{staff_api_without_staff_role}', exact=True).wait_for()
+                page.evaluate("async () => { await api('/api/users/2/export'); }")
+                page.get_by_text('COMMON{export_everything_including_not_yours}', exact=True).wait_for()
                 page.goto(origin)
                 assert page.locator('#lab-discoveries').is_hidden()
                 page.evaluate('document.fonts.ready')
@@ -67,10 +67,11 @@ def main():
                     page.locator('#search-results a').first.click()
                 page.get_by_role('heading', name='Maya Chen', exact=True).wait_for()
                 page.wait_for_load_state('networkidle')
-                assert profile_response.value.json()['email'] == 'maya@common.test'
-                assert profile_response.value.json()['flags'] == ['COMMON{private_email_public_response}']
-                assert profile_response.value.headers['x-lab-flags'] == 'COMMON{private_email_public_response}'
-                assert page.locator('#lab-discoveries').is_hidden(), 'Passive profile load announced an exploit flag'
+                profile_body = profile_response.value.json()
+                assert 'email' not in profile_body, 'Fixed baseline: profile API leaked a private email'
+                assert 'flags' not in profile_body
+                assert 'x-lab-flags' not in profile_response.value.headers
+                assert page.locator('#lab-discoveries').is_hidden(), 'Passive profile load announced a flag'
                 page.get_by_role('link', name='Settings', exact=True).click()
                 page.locator('input[name="name"]').fill('  Alex Updated  ')
                 page.get_by_label('About you', exact=True).fill('Updated from a real browser.')
@@ -257,23 +258,14 @@ def main():
                         const buttons = [...heading.querySelectorAll('.post-controls > *')].map(el => el.getBoundingClientRect());
                         return person.right <= controls.left && buttons[0].right <= buttons[1].left;
                     }'''), f'Post controls overlap at {width}px'
-                # Model an intercepting proxy changing an own-post DELETE to another ID.
-                def change_delete_target(route):
-                    response = route.fetch(url=origin + '/api/posts/1')
-                    assert response.json()['flags'] == ['COMMON{not_your_post_to_delete}']
-                    assert response.headers['x-lab-flags'] == 'COMMON{not_your_post_to_delete}'
-                    route.fulfill(response=response)
-                page.route('**/api/posts/4', change_delete_target)
+                # Deleting your own post removes just that card.
                 page.once('dialog', lambda dialog: dialog.accept())
                 page.locator('#post-4 .delete-post').click()
-                page.get_by_text('COMMON{not_your_post_to_delete}', exact=True).wait_for()
-                page.locator('#post-1').wait_for(state='detached')
-                assert page.locator('#post-4').count() == 1, 'Changed request removed the wrong card'
-                page.unroute('**/api/posts/4')
+                page.locator('#post-4').wait_for(state='detached')
                 assert not errors, errors
                 assert not external, external
                 browser.close()
-                print('Browser smoke passed: feed, likes, saves, posts, comments, search, settings, messages, mobile logout, signup identity, private bookmarks, conversation race, live identity updates, cross-account response isolation, expired sessions, HTML/API discovery flags, 8 responsive widths, desktop reading measure, search dropdowns, reduced motion; no JS errors or external requests.')
+                print('Browser smoke passed: feed, likes, saves, posts, comments, search, settings, messages, mobile logout, signup identity, private bookmarks, conversation race, live identity updates, cross-account response isolation, expired sessions, fixed v1 baseline (hidden post, private email), BAC-07 export flag banner, 8 responsive widths, desktop reading measure, search dropdowns, reduced motion; no JS errors or external requests.')
         finally:
             server.shutdown()
             thread.join()

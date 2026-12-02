@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>Verify it’s you — Common</title>
+  <link rel="icon" href="{{ url_for('static', filename='mark.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<main class="auth-layout">
+  <section class="auth-form-wrap">
+    <form id="verify-form" class="auth-form">
+      <span class="eyebrow">ONE MORE STEP</span>
+      <h2>Verify it’s you.</h2>
+      <p>Enter the 6-digit code from your authenticator app.</p>
+      <div class="form-error" role="alert" id="verify-error" hidden></div>
+      <label>Verification code<input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" required></label>
+      <button class="primary" type="submit">Verify <span>→</span></button>
+      <div class="auth-switch"><a href="/logout-link" id="cancel">Use a different account</a></div>
+    </form>
+  </section>
+</main>
+<script>
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+const error = document.getElementById('verify-error');
+document.getElementById('verify-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  error.hidden = true;
+  const response = await fetch('/api/2fa/verify', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+    body: JSON.stringify({code: document.getElementById('code').value.trim()}),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (result.ok) { location.assign('/'); return; }
+  error.textContent = result.error || 'That code is not right. Try again.';
+  error.hidden = false;
+});
+document.getElementById('cancel').addEventListener('click', event => {
+  event.preventDefault();
+  const form = document.createElement('form');
+  form.method = 'post'; form.action = '/logout';
+  const token = document.createElement('input');
+  token.name = 'csrf'; token.value = csrf; form.append(token);
+  document.body.append(form); form.submit();
+});
+</script>
+</body>
+</html>

@@ -1,132 +1,60 @@
-# Real-world grounding review — instructor only
+# Real-world grounding — instructor only (v2)
 
 ## What this document claims
 
-Common is a **fictional, simplified teaching application**, not a reproduction of any company's code or a vulnerable version of the products below. Its **nine graded exercises** model failure modes documented in real products. Flags and fictional records are classroom instrumentation, not secrets from real incidents.
+Common is a **fictional, simplified teaching application**, not a reproduction of any product. Its seven graded exercises model well-documented vulnerability *classes*. Flags and records are classroom instrumentation, not secrets from real incidents.
 
-A published vulnerability is not automatically a confirmed malicious breach. The source may describe a researcher demonstration or vendor-discovered flaw. Do not tell students that every case was exploited against real victims. Likewise, do not copy a source CVSS score onto this lab: prerequisites, data sensitivity, and impact differ.
+These are **failure-mode analogues**, not exact CVE reproductions. Require the request, the permission boundary crossed, the observed impact, and the remediation — not merely a token or a CWE label. Do not copy a published severity score onto this lab: prerequisites, data sensitivity, and impact differ.
 
-These nine exercises are **not nine unrelated vulnerability classes**. Several are read/write manifestations of missing authorization. Require the request, permission boundary, observed impact, and remediation—not merely a token or a CWE label.
+To keep the grounding honest, each row cites a stable vulnerability class (CWE) and a reputable, freely available teaching reference rather than a specific victim or CVE that would imply an exact reproduction.
 
-## Review summary
+## Mapping
 
-| Lab exercise | Documented case | Shared failure mode | Important difference |
-| --- | --- | --- | --- |
-| INFO-01: private email in profile JSON | Mattermost, CVE-2022-0708 | An API returns a private email to an authenticated user who should not receive it | Mattermost's case concerns the team creator's email; Common uses a member profile serializer |
-| INFO-02: exposed environment backup | Laravel-related CVE-2017-16894 | An exposed environment file discloses operational secrets | The CVE has a specific environment-file-permissions cause; Common deliberately serves a backup route |
-| INFO-03: verbose search exception | Ajenti, CVE-2018-1000083 | Malformed input produces a traceback containing an internal server path | Ajenti's input was login JSON; Common uses a logged-in search limit |
-| BAC-01: hidden post available through another read surface | Flarum, CVE-2023-22488 | Visibility checks on one surface do not protect all paths to the same private content | Flarum leaked through email notifications; Common leaks through direct HTML/JSON/comment endpoints |
-| BAC-02: another member's profile can be edited | Kanboard, CVE-2017-15199 | An authenticated user changes another user's private object's metadata | Kanboard's object was a project; Common's is a user profile |
-| BAC-03: privileged property accepted in an update | GitHub's March 2012 public-key incident | Insufficient control of accepted update parameters crosses a privilege boundary | GitHub's case attached a key to an organization; Common accepts a `role` property |
-| BAC-04: deleting another member's post | Facebook Graph API album-deletion disclosure by Laxman Muthiyah | A valid attacker credential plus a victim object ID permits unauthorized deletion | The original required a Facebook mobile-app token and an album ID; Common uses a member session and post ID |
-| BAC-05: reading another conversation | Rocket.Chat, CVE-2022-32220 | A message-reading method fails to enforce room membership | The original method was `getUserMentionsByChannel`; Common uses a direct conversation GET |
-| BAC-06: member reaches a staff API | Cisco DCNM, CVE-2020-3112 | A low-privileged authenticated account can invoke an API with administrative privileges | Common's moderation API is a simplified analogue, not Cisco's crafted request or exact endpoint |
+| Lab exercise | Class (CWE) | Shared failure mode | Reference | Important difference |
+| --- | --- | --- | --- | --- |
+| AUTH-01: authenticated before the second factor | CWE-287 Improper Authentication; CWE-306 Missing Auth for Critical Function | The session is treated as fully authenticated after the password step, so the second factor is skippable by browsing past it | OWASP ASVS v4 §2 (authentication verification); PortSwigger Web Security Academy, "2FA bypass" labs | Common establishes the session at password acceptance; a real app may leak the step through a flag, a redirect, or an unprotected API |
+| AUTH-02: no rate limit on the OTP | CWE-307 Improper Restriction of Excessive Authentication Attempts; CWE-799 | A short, numeric second-factor code can be brute-forced because attempts are neither throttled nor locked out | OWASP ASVS §2.2 (general authenticator requirements); OWASP Authentication Cheat Sheet | Common awards on attempt volume, not a correct guess; a real brute force would also need the valid code |
+| AUTH-03: reset token disclosed in the response | CWE-640 Weak Password Recovery Mechanism; CWE-200 | A password-reset token is returned to the caller instead of delivered out of band, enabling takeover without inbox access | OWASP Forgot Password Cheat Sheet | Common returns the token in a "debug" field; real leaks have included logs, redirects, and API responses |
+| BAC-07: account export IDOR | CWE-639 Authorization Bypass Through User-Controlled Key; OWASP API1:2023 BOLA | A bulk export endpoint does not verify that the requested account belongs to the caller | OWASP API Security Top 10 (2023), API1 Broken Object Level Authorization | Common exports a user; the class covers any object exported by a guessable identifier |
+| API-01: GraphQL introspection exposes hidden fields | CWE-200 Exposure of Sensitive Information; OWASP API9 Improper Inventory Management | Introspection left enabled lets a client enumerate the schema, including fields that should not exist on a client-facing type | OWASP GraphQL Cheat Sheet | Common exposes `email`/`totpSecret`/`passwordHash` on the `User` type; the lesson is schema exposure plus over-broad field design |
+| API-02: GraphQL field/object authorization | OWASP API1 BOLA / API3 Broken Object Property Level Authorization | A resolver returns another user's private fields with no per-object or per-field authorization, even though REST hides them | OWASP API Security Top 10 (2023), API1/API3 | Common's REST layer is hardened but the GraphQL resolver is not — a common real-world drift between two front doors |
+| API-03: GraphQL mutation mass-assignment | CWE-915 Improperly Controlled Modification of Dynamically-Determined Object Attributes; OWASP API3/API5 | A mutation accepts privileged or cross-owner attributes (`role`) without authorization | OWASP API Security Top 10 (2023), API3/API5; OWASP Mass Assignment Cheat Sheet | Common accepts `role` and edits any `id`; the class is any unchecked attribute crossing a privilege boundary |
 
-**Classification:** all rows are same-failure-mode/class analogues. None is advertised as an exact CVE reproduction. BAC-01 in particular is an alternate-read-surface analogy, not evidence that Flarum had Common's numeric-post-ID endpoint.
+**Classification:** all rows are same-class analogues. None is advertised as an exact reproduction of a specific product or CVE.
 
-## Sources and evaluation notes
+## Teaching notes per exercise
 
-### INFO-01 — Mattermost private-email disclosure
+### AUTH-01 — authenticated before the second factor
 
-- [Vendor-authored CVE record, CVE-2022-0708](https://www.cve.org/CVERecord?id=CVE-2022-0708)
-- [CVE record JSON](https://cveawg.mitre.org/api/cve/CVE-2022-0708)
-- [Mattermost security updates](https://mattermost.com/security-updates/)
+The transferable lesson: multi-factor authentication only helps if the session remains **unauthenticated** until the factor is verified. A two-stage design stores a "pending" principal that cannot access protected resources; Common instead sets the real `user_id` at password time and merely redirects to the verify page. Require the student to show a protected read (feed or an API) succeeding while the verify step is still outstanding, not just the redirect.
 
-The vendor record describes authenticated team members obtaining the team creator's private email through an API. Common's account settings explicitly promise that email is not displayed on a public profile. Compare an ordinary profile page with another user's profile API. The email returned—not knowing a numeric ID—is the disclosure evidence. Do not claim account takeover from this email-only exercise.
+### AUTH-02 — no rate limit on the OTP
 
-### INFO-02 — Environment-file exposure
+A six-digit code has one million values; without throttling or lockout it is guessable offline-fast. Common scores the *absence of a limit* (volume of accepted attempts), because awarding on a correct guess would be non-deterministic in a classroom. Make students argue the real impact (expected guesses, time) rather than claim they "cracked" it. The fix is throttling, lockout, and short expiry of the pending verification — all server-side.
 
-- [CVE-2017-16894](https://www.cve.org/CVERecord?id=CVE-2017-16894)
-- [CVE record JSON and its scope qualification](https://cveawg.mitre.org/api/cve/CVE-2017-16894)
+### AUTH-03 — reset token disclosed
 
-The record describes disclosure through `/.env` in Laravel through 5.5.21 and explicitly narrows its cause to `writeNewEnvironmentFileWith` using `file_put_contents` without restricting permissions. It does **not** mean every Laravel installation exposes `.env`, nor that a URL named `.env` is inherently vulnerable.
+A recovery token is a bearer credential. Returning it in the HTTP response (here, a `debug_reset_token` left in by "a developer") means anyone who can call the endpoint can reset any account. Require a completed takeover: issue the reset for an account the student does not own, set a new password, and sign in. The fix is to deliver the token out of band, make it single-use, and expire it.
 
-Common substitutes an intentionally served `.env.bak` artifact. The disclosed signing key is actually used by the lab. A fake key that cannot affect authentication would not demonstrate the claimed chain. Do not claim Laravel's precise filesystem bug exists in this Flask app.
+### BAC-07 — account export IDOR
 
-### INFO-03 — Traceback disclosure
+Bulk/export endpoints are high-value because one request returns a whole object graph. Common's export returns email, private posts, and direct messages for any `id`. This is textbook Broken Object Level Authorization (OWASP API1). Require the before/after: the student's own export is allowed; another member's is not, yet returns private content. The fix authorizes the export against the session owner (or admin).
 
-- [CVE-2018-1000083](https://www.cve.org/CVERecord?id=CVE-2018-1000083)
-- [CVE record JSON](https://cveawg.mitre.org/api/cve/CVE-2018-1000083)
+### API-01 / API-02 / API-03 — insecure GraphQL
 
-The Ajenti record specifically describes malformed login JSON returning a traceback that leaks a server path. Common intentionally returns a real Python traceback for an invalid search limit. This is a **limited information-disclosure lesson**, not automatic RCE or proof of exposed credentials. A generic 500 without internal details should not earn the flag. Real programs may classify a path-only disclosure as low severity or informational.
+GraphQL does not add authorization by itself; every resolver must enforce it. Common deliberately leaves introspection on and the resolvers unguarded, while the REST layer is hardened — a realistic drift when a second API is bolted on. Teach the contrast directly: `GET /api/users/2` hides the email, but `{ user(id: 2) { email } }` does not. For API-03, require persistent privilege gain (visit `/staff` after the mutation), not merely that the mutation echoed a `role`.
 
-### BAC-01 — Visibility enforced inconsistently
-
-- [Flarum's advisory, GHSA-8gcg-vwmw-rxj4 / CVE-2023-22488](https://github.com/flarum/framework/security/advisories/GHSA-8gcg-vwmw-rxj4)
-
-Flarum's advisory explains that listed alerts used a visibility check while email notifications could still carry restricted content. Its exploit prerequisites include the relevant subscription/notification behavior; Common does not reproduce those features.
-
-The transferable lesson is that filtering a feed does not authorize every other content read. In Common, use the author's **private post 7** as the clearest comparison. The `circle` label is simplified: this app does not implement a social graph, so do not pretend to demonstrate a real friend-list implementation. Comments only earn a read flag when an actual comment is returned, not for an empty list. A seeded private reviewer comment gives this alternate endpoint meaningful fictional evidence.
-
-### BAC-02 — Unauthorized object editing
-
-- [CVE-2017-15199](https://www.cve.org/CVERecord?id=CVE-2017-15199)
-- [Kanboard's referenced fix](https://github.com/kanboard/kanboard/commit/074f6c104f3e49401ef0065540338fc2d4be79f0)
-
-The record describes authenticated users altering form data to edit another user's private project metadata, including Name, Email, Identifier, and Description. Common changes the resource type to a profile and the transport to JSON PATCH. Require a before/after comparison proving a stored value changed. A 200 response to a no-op or nonexistent target is insufficient.
-
-### BAC-03 — Privileged-field update / mass-assignment pattern
-
-- [GitHub: Public Key Security Vulnerability and Mitigation, March 4, 2012](https://github.blog/news-insights/the-library/public-key-security-vulnerability-and-mitigation/)
-
-GitHub's own incident report says a user added a public key to the Rails organization and pushed a file as a demonstration. It identifies unchecked incoming form parameters as a mass-assignment vulnerability.
-
-Common does not run Rails or use an automatic ORM binder. Its deliberately over-broad update allowlist simulates the same field-level trust failure by accepting `role`. Demonstrate persistent privilege gain and access to `/staff`, not merely that the request body contains `admin`.
-
-### BAC-04 — Unauthorized deletion
-
-- [Laxman Muthiyah: Deleting any photo albums — How I Hacked Your Facebook Photos](https://thezerohack.com/how-i-hacked-your-facebook-photos)
-
-The researcher describes a successful Graph API DELETE using his own Facebook-for-Android token and another user's album ID, and reports Facebook's fix. The current page carries a later publication/republishing timestamp; do not infer an incident date from that timestamp alone.
-
-Common's attacker is an ordinary member deleting another member's post. It does not reproduce Facebook's mobile-app token distinction. Require that the target existed beforehand and is gone afterward. Use fictional fixtures; perform deletion exercises last.
-
-### BAC-05 — Private-message reads without membership
-
-- [CVE-2022-32220](https://www.cve.org/CVERecord?id=CVE-2022-32220)
-- [CNA record JSON](https://cveawg.mitre.org/api/cve/CVE-2022-32220)
-- [Researcher disclosure referenced by the CNA](https://hackerone.com/reports/1410246)
-
-The record says Rocket.Chat before v5 disclosed private-channel and direct messages through `getUserMentionsByChannel` regardless of room access permission. This supports a **read-disclosure** exercise.
-
-Common previously also allowed uninvited message injection. That extra behavior was not established by this source, so POST now checks membership and rejects a nonparticipant with 403. GET deliberately remains vulnerable and returns the flag with the disclosed conversation. Never describe this as a faithful implementation of Rocket.Chat's Meteor method.
-
-### BAC-06 — Function-level API authorization
-
-- [Cisco advisory: DCNM privilege escalation](https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-20200219-dcnm-priv-esc)
-- [Vendor-authored CVE-2020-3112 record](https://www.cve.org/CVERecord?id=CVE-2020-3112)
-
-Cisco describes insufficient REST API access-control validation allowing a low-privileged authenticated user to interact with administrative privileges. The vendor record states PSIRT was not aware of malicious use at publication; this is not evidence of a confirmed breach.
-
-Common uses a staff-page role gate contrasted with an API that only requires login. That UI/API contrast is a teaching simplification, not a claim about Cisco's UI. Reading protected reports or changing an existing unresolved report proves the lab impact.
-
-## Supplemental chain: a known signing key can defeat session integrity
-
-- [Apache's CVE-2023-27524 announcement](https://www.openwall.com/lists/oss-security/2023/04/24/2)
-- [Apache-authored CVE record](https://www.cve.org/CVERecord?id=CVE-2023-27524)
-- [CISA Known Exploited Vulnerabilities entry](https://www.cisa.gov/known-exploited-vulnerabilities-catalog?field_cve=CVE-2023-27524)
-
-Apache Superset through 2.0.1 could permit unauthorized authentication on installations retaining its default `SECRET_KEY`. The key signs session cookies. Common uses Flask signed sessions too, so this is a close technical analogue for what happens **after** the lab key is known.
-
-The original key source was an unchanged default, not Common's exposed backup. Common deliberately combines two known failure modes: environment-secret disclosure and session forgery. It does not claim that Superset had this backup route or that RCE is implemented here. No separate chain token is awarded because a stateless app cannot reliably distinguish a correctly forged cookie from a legitimately signed one; grade the comparison and staff access as evidence.
-
-## Changes made after review
-
-1. Removed the `robots.txt` flag. Reading published crawl instructions is reconnaissance, not exploitation.
-2. Removed the health-metadata flag. A version, release, or storage path alone does not establish a sensitive-data or privilege boundary violation. These remain breadcrumbs; this is not a simulation of an exposed Spring Actuator environment or command endpoint.
-3. Limited BAC-05 to unauthorized reads and enforced membership on writes, matching the scope supported by its source.
-4. Stopped awarding a hidden-comment read flag for an empty response. Added a fictional private reviewer comment to fresh fixtures so an actual disclosure can be demonstrated.
-5. Kept flag names and fictional stories separate from the historical sources. There are no real victim records or live-company targets in the lab.
-
-Existing databases are not automatically reset or populated with the new private comment. The direct private-post read still works; reset a disposable classroom instance if you want the new fixture. **A reset destroys existing edits and registrations.**
+The optional chain (reset → sign in → skip 2FA, or read `totpSecret` via API-02) shows how disclosure and authentication flaws compose into account takeover. No separate chain token is awarded; grade the demonstrated takeover.
 
 ## Instructor evaluation checklist
 
 - Can the learner show the legitimate behavior and the unauthorized comparison using accounts they control or approved fixtures?
-- Is there actual private content, a stored unauthorized edit, deletion, or privileged function—not just an unusual status code?
-- Does the explanation identify the missing server-side boundary rather than calling sequential IDs a vulnerability by themselves?
-- Does the learner distinguish authentication from authorization, and disclosure from takeover/RCE?
-- Can they explain one material difference between the lab and the cited real-world case?
-- Would enforcing the proposed repair on every relevant endpoint stop the exploit while preserving normal use?
+- Is there real private content, a stored unauthorized change, or a completed takeover — not just an unusual status code?
+- Does the explanation name the missing server-side control (session staging, rate limiting, out-of-band token, object/field authorization) rather than calling an ID or a schema field a vulnerability by itself?
+- Does the learner distinguish authentication from authorization, and disclosure from takeover?
+- Can they explain one material difference between the lab and the cited class?
+- Would the proposed repair, applied on every relevant endpoint (including GraphQL), stop the exploit while preserving normal use?
 
-To add an exercise, first record a source and its actual prerequisites/impact here, label any simplifications, then write positive and negative regression tests. Test **only the isolated lab**, not the historical products or their hosted services.
+## Adding an exercise
+
+Record the class (CWE/OWASP), a reputable reference, and the real prerequisites/impact here; label simplifications; add catalog rows to `guide.md` and `STUDENT.md`; and write positive and negative regression tests. Test **only the isolated lab**.
