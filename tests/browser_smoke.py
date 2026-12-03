@@ -40,7 +40,7 @@ def main():
                 assert page.locator('#lab-discoveries').is_hidden()
                 # Live exercise: the account export has no ownership check (BAC-07).
                 page.goto(origin)
-                page.evaluate("async () => { await api('/api/users/2/export'); }")
+                page.evaluate("async () => { await gql('{ export(id:2){ account { email } } }'); }")
                 page.get_by_text('COMMON{export_everything_including_not_yours}', exact=True).wait_for()
                 page.goto(origin)
                 assert page.locator('#lab-discoveries').is_hidden()
@@ -63,15 +63,10 @@ def main():
                 page.locator('.comment-list p').filter(has_text='A real browser reply').wait_for()
                 page.locator('#search').fill('Maya')
                 page.locator('#search').press('Enter')
-                with page.expect_response(origin + '/api/users/2') as profile_response:
-                    page.locator('#search-results a').first.click()
+                page.locator('#search-results a').first.click()
                 page.get_by_role('heading', name='Maya Chen', exact=True).wait_for()
-                page.wait_for_load_state('networkidle')
-                profile_body = profile_response.value.json()
-                assert 'email' not in profile_body, 'Fixed baseline: profile API leaked a private email'
-                assert 'flags' not in profile_body
-                assert 'x-lab-flags' not in profile_response.value.headers
-                assert page.locator('#lab-discoveries').is_hidden(), 'Passive profile load announced a flag'
+                assert 'maya@common.test' not in page.content(), 'Profile page leaked a private email'
+                assert page.locator('#lab-discoveries').is_hidden(), 'Profile browsing announced a flag'
                 page.get_by_role('link', name='Settings', exact=True).click()
                 page.locator('input[name="name"]').fill('  Alex Updated  ')
                 page.get_by_label('About you', exact=True).fill('Updated from a real browser.')
@@ -82,17 +77,16 @@ def main():
                 assert page.locator('.account small').text_content() == '@alex', 'Display-name edit changed the account identity'
                 assert page.locator('.top-avatar .avatar').text_content() == 'AU'
                 assert page.locator('input[name="name"]').input_value() == 'Alex Updated', 'Form did not apply server-normalized values'
-                # Simulate a proxy changing the PATCH target: never merge that user into our sidebar.
-                page.route('**/api/users/1', lambda route: route.fulfill(json={
-                    'ok': True, 'user': {'id': 2, 'username': 'maya', 'name': 'Different Account'},
-                    'changed_fields': ['name']
+                # Simulate a proxy changing the mutation target: never merge that user into our sidebar.
+                page.route('**/api/graphql', lambda route: route.fulfill(json={
+                    'data': {'updateUser': {'id': 2, 'username': 'maya', 'name': 'Different Account'}}
                 }))
                 page.locator('input[name="name"]').fill('Submitted Name')
                 page.get_by_role('button', name='Save changes').click()
                 page.get_by_role('status').filter(has_text='not your signed-in account').wait_for()
                 assert page.locator('.account strong').text_content() == 'Alex Updated'
                 assert page.locator('.settings-avatar strong').text_content() == 'Alex Updated'
-                page.unroute('**/api/users/1')
+                page.unroute('**/api/graphql')
                 page.reload()
                 assert page.get_by_label('About you', exact=True).input_value() == 'Updated from a real browser.'
                 assert page.locator('input[name="name"]').input_value() == 'Alex Updated'
@@ -141,17 +135,19 @@ def main():
                 page.evaluate('''async () => {
                     const originalFetch = window.fetch;
                     const pending = {};
-                    window.fetch = path => new Promise(resolve => {
-                        pending[path] = subject => resolve({
-                            ok: true, headers: new Headers(), json: async () => ({subject, messages: []})
+                    window.fetch = (path, opts) => new Promise(resolve => {
+                        const vars = JSON.parse(opts.body).variables;
+                        pending[vars.id] = subject => resolve({
+                            ok: true, status: 200, headers: new Headers(),
+                            json: async () => ({data: {conversation: {subject, messages: []}}})
                         });
                     });
                     try {
                         const first = loadConversation('1');
                         const second = loadConversation('2');
-                        pending['/api/conversations/2']('Latest selection');
+                        pending[2]('Latest selection');
                         await second;
-                        pending['/api/conversations/1']('Stale selection');
+                        pending[1]('Stale selection');
                         await first;
                         if (document.querySelector('#conversation-title').textContent !== 'Latest selection') {
                             throw new Error('Stale conversation response replaced the latest selection');
@@ -203,10 +199,9 @@ def main():
                 page.goto(origin + '/settings')
                 # User-controlled profile text must not push the layout sideways.
                 page.evaluate('''async () => {
-                    const id = document.querySelector('#settings-form').dataset.id;
-                    await api('/api/users/' + id, 'PATCH', {
-                        name: 'A'.repeat(80), bio: 'B'.repeat(500), location: 'C'.repeat(100)
-                    });
+                    const id = Number(document.querySelector('#settings-form').dataset.id);
+                    await gql('mutation($id:Int!,$n:String!,$b:String!,$l:String!){ updateUser(id:$id, name:$n, bio:$b, location:$l){ id } }',
+                        {id, n: 'A'.repeat(80), b: 'B'.repeat(500), l: 'C'.repeat(100)});
                 }''')
                 for width in [320, 768, 1440]:
                     page.set_viewport_size({'width': width, 'height': 900})
@@ -232,7 +227,6 @@ def main():
                 page.locator('.auth-form button').click()
                 page.wait_for_url(origin + '/')
                 page.goto(origin + '/people/jules')
-                page.wait_for_function('!document.querySelector("[data-post-source]").hasAttribute("aria-busy")')
                 page.get_by_role('link', name='Open post', exact=True).first.click()
                 page.wait_for_url(origin + '/posts/2')
                 page.goto(origin + '/people/jules')
@@ -248,7 +242,6 @@ def main():
                 page.wait_for_url(conversation_url)
                 page.locator('#message-list').get_by_text('Hello from your profile!', exact=True).wait_for()
                 page.goto(origin)
-                page.wait_for_function('!document.querySelector("[data-post-source]").hasAttribute("aria-busy")')
                 for width in [320, 390, 1440]:
                     page.set_viewport_size({'width': width, 'height': 1080})
                     assert page.evaluate('''() => {

@@ -20,7 +20,7 @@
       </section>
       {% endif %}
       <div class="feed-divider"><h2>{{ 'Your collection' if tab == 'saved' else 'The neighborhood' }}</h2><span>Newest first</span></div>
-      <div data-post-source="/api/posts?view=cards&amp;tab={{ tab }}">{% include '_posts.html' %}</div>
+      <div>{% include '_posts.html' %}</div>
       <div class="feed-end">{{ icon('flower') }} You’re in good company.</div>
     </section>
     <aside class="right-rail" aria-label="In your neighborhood">

@@ -4,14 +4,25 @@ Keep this file and the repository away from student-facing web hosting. Flask se
 
 ## What changed in v2
 
-The nine original flaws (INFO-01..03, BAC-01..06) are **fixed** and now form the secure baseline:
+**GraphQL is now the only data API.** Every data read and write the app performs
+goes through `POST /api/graphql` (queries and mutations). The old REST data
+endpoints (`/api/posts`, `/api/users/<id>`, `/api/conversations`, `/api/search`,
+`/api/users/<id>/export`, …) have been **removed** and return 404. Authentication
+stays REST: `/login`, `/login/verify`, `/api/2fa/*`, `/api/password/*`, `/signup`,
+`/logout`. The HTML pages are server-rendered shells; the browser talks GraphQL
+for everything dynamic (compose, like/save, comments, messages, search, settings).
 
-- Profile API returns the private email only to the owner or an admin.
-- The `/ops/` backup route and verbose `/api/internal/health` are gone; search validates its limit and the error handler no longer prints a traceback.
-- Direct reads of posts, comments, likes, and saves enforce the same visibility predicate as the feed.
-- Profile edits require ownership; `role` is admin-only; deletions require author or admin; conversation reads require membership; the staff API requires the admin role.
+The nine original flaws (INFO-01..03, BAC-01..06) are **fixed**. Within GraphQL the
+secure resolvers are the baseline:
 
-A student who already solved v1 cannot re-farm those tokens. The **seven live exercises** are new.
+- `user(id:)` returns another account's private fields only through the insecure path (API-02); public fields are free.
+- `post(id:)`, `comments(postId:)`, and `toggleReaction` enforce post visibility; hidden posts error out.
+- `deletePost` requires author or admin; `conversation`/`sendMessage` require membership; `staffReports`/`resolveReport` require admin.
+- The `/ops/` backup route and verbose health endpoint are gone; the error handler prints no traceback.
+
+The **insecure** resolvers are `user`/`users`/`updateUser` and introspection
+(API-01/02/03), plus `export` (BAC-07). A student who already solved v1 cannot
+re-farm those tokens. The **seven live exercises** are new.
 
 ## Accounts
 
@@ -32,9 +43,9 @@ Give students Alex's account or let them register. Maya is pre-enrolled in two-s
 | AUTH-01 | Auth / 2FA | Login flow | Sign in as a 2FA account (maya, or enable it on your own), then request `/` or any API before verifying the code | Full access without the second factor | Keep the session unauthenticated until the OTP is verified (two-stage session state) |
 | AUTH-02 | Auth / 2FA | `POST /api/2fa/verify` | Submit many wrong codes in the pending-verify state | No rate limit or lockout → a 6-digit code is brute-forceable | Rate-limit, lock out, and expire the pending verification |
 | AUTH-03 | Auth / 2FA | `POST /api/password/forgot` → `/reset` | Request a reset for any username; read the token the response returns | Account takeover without inbox access | Never return the token; deliver it out-of-band, one-time, expiring |
-| BAC-07 | BAC (IDOR) | `GET /api/users/<id>/export` | Change the id to another member's | Download another account: email, private posts, direct messages | Authorize the export against the session owner (or admin) |
+| BAC-07 | BAC (IDOR) | `POST /api/graphql` | `{ export(id: 2){ account { email } posts { body } messages { body } } }` | Download another account: email, private posts, direct messages | Authorize the export against the session owner (or admin) |
 | API-01 | GraphQL | `POST /api/graphql` | Run an introspection query (`__schema`/`__type`) | Schema reveals private fields (`email`, `totpSecret`, `passwordHash`) | Disable introspection in production; do not expose sensitive fields on the type |
-| API-02 | GraphQL | `POST /api/graphql` | `{ user(id: 2) { email totpSecret } }` | Any member reads another account's private fields; REST hides them, GraphQL does not | Enforce object/field-level authorization in resolvers, not only at the REST layer |
+| API-02 | GraphQL | `POST /api/graphql` | `{ user(id: 2) { email totpSecret } }` (also `{ users { email totpSecret } }`) | Any member reads another account's private fields; the secure resolvers refuse, these do not | Enforce object/field-level authorization in every resolver |
 | API-03 | GraphQL | `POST /api/graphql` | `mutation { updateUser(id: 1, role: "admin") { role } }` | Privilege escalation / editing other accounts through the mutation | Apply ownership and field allowlists in resolvers; never trust a client-supplied `role` |
 
 **Optional chain:** reset maya's password (AUTH-03), sign in as maya, then use AUTH-01 to skip her second factor — resetting a password does not clear an enrolled 2FA, but the bypass does. API-02 also hands you her `totpSecret` directly, which is enough to compute her live codes.
@@ -69,17 +80,23 @@ const api = (path, method = 'GET', body) => fetch(path, {
   ...(body === undefined ? {} : {body: JSON.stringify(body)}),
 }).then(r => r.json());
 
+const gql = (query, variables = {}) => fetch('/api/graphql', {
+  method: 'POST',
+  headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+  body: JSON.stringify({query, variables}),
+}).then(r => r.json());
+
 // BAC-07: export another member's account.
-await api('/api/users/2/export');
+await gql('{ export(id: 2){ account { email } posts { body } messages { body } } }');
 
 // API-01: enumerate the hidden fields.
-await api('/api/graphql', 'POST', {query: '{ __schema { types { name fields { name } } } }'});
+await gql('{ __schema { types { name fields { name } } } }');
 
-// API-02: read another account's private fields.
-await api('/api/graphql', 'POST', {query: '{ user(id: 2) { username email totpSecret twofaEnabled } }'});
+// API-02: read another account's private fields (also via { users { email totpSecret } }).
+await gql('{ user(id: 2){ username email totpSecret twofaEnabled } }');
 
 // API-03: grant yourself admin, then visit /staff.
-await api('/api/graphql', 'POST', {query: 'mutation { updateUser(id: 1, role: "admin") { id role } }'});
+await gql('mutation { updateUser(id: 1, role: "admin"){ id role } }');
 ```
 
 2FA exercises (logged out for the reset, pending-verify for the OTP):
@@ -97,10 +114,10 @@ The lab signing key is no longer disclosed (the backup route is gone). Setting `
 
 ## Suggested sequence
 
-1. **Recon:** inventory routes, cookies, headers, the settings page, and the `/api/graphql` endpoint. Confirm the old v1 surfaces are now closed.
+1. **Recon:** inventory routes, cookies, headers, the settings page, and the `/api/graphql` endpoint (the only data API). Confirm the old REST data endpoints now 404.
 2. **Authentication:** enable 2FA, observe the pre-verify session (AUTH-01), probe the OTP endpoint for rate limiting (AUTH-02), and inspect the reset flow (AUTH-03).
 3. **Authorization:** compare an own export with another member's (BAC-07).
-4. **GraphQL:** introspect (API-01), read private fields (API-02), then mutate a role (API-03). Contrast with the now-hardened REST endpoints.
+4. **GraphQL:** introspect (API-01), read private fields (API-02), then mutate a role (API-03). Contrast with the secure resolvers (`post`, `conversation`, `deletePost`, `staffReports`) that do enforce authorization.
 5. **Chain:** combine AUTH-03 + AUTH-01 (or API-02) to take over and sign in as another member.
 6. **Repair session:** implement one server-side control per category, invert the relevant tests, and check for alternate endpoints that still bypass it.
 

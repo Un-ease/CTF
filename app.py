@@ -81,9 +81,13 @@ def create_app(config=None):
             session.pop('user_id', None)
             session.pop('twofa_pending', None)
         if request.method in {'POST', 'PATCH', 'DELETE', 'PUT'}:
-            token = request.headers.get('X-CSRF-Token') or request.form.get('csrf', '')
-            if not hmac.compare_digest(token.encode('utf-8'), session['csrf'].encode('utf-8')):
-                abort(400, 'Your session changed. Refresh the page and try again.')
+            # An anonymous call to the login-gated GraphQL API should surface as
+            # 401 (so the client re-authenticates), not a CSRF 400.
+            anonymous_api = g.user is None and request.path == '/api/graphql'
+            if not anonymous_api:
+                token = request.headers.get('X-CSRF-Token') or request.form.get('csrf', '')
+                if not hmac.compare_digest(token.encode('utf-8'), session['csrf'].encode('utf-8')):
+                    abort(400, 'Your session changed. Refresh the page and try again.')
 
     @app.context_processor
     def template_context():
@@ -322,272 +326,21 @@ def create_app(config=None):
     def staff():
         return render_template('staff.html', tab='staff', reports=get_db().execute('SELECT * FROM reports').fetchall())
 
-    # --- JSON API --------------------------------------------------------
-
-    def post_collection(posts):
-        result = {'posts': [dict(post) for post in posts]}
-        if request.args.get('view') == 'cards':
-            result['html'] = render_template('_post_cards.html', posts=posts, tab=request.args.get('tab', 'feed'))
-        return jsonify(result)
-
-    @app.get('/api/posts')
-    @login_required
-    def list_posts():
-        if request.args.get('tab') == 'saved':
-            posts = post_query("(p.visibility='public' OR p.user_id=?) AND EXISTS(SELECT 1 FROM saves WHERE post_id=p.id AND user_id=?)", (g.user['id'], g.user['id']))
-        else:
-            posts = post_query("p.visibility='public'")
-        return post_collection(posts)
-
-    @app.get('/api/users')
-    @login_required
-    def list_users():
-        query = request.args.get('q', '')
-        users = get_db().execute('SELECT * FROM users WHERE name LIKE ? OR username LIKE ? ORDER BY id LIMIT 50', (f'%{query}%', f'%{query}%')).fetchall()
-        return jsonify(users=[public_user(user) for user in users])
-
-    @app.get('/api/users/<int:user_id>/posts')
-    @login_required
-    def user_posts(user_id):
-        if get_db().execute('SELECT id FROM users WHERE id=?', (user_id,)).fetchone() is None:
-            abort(404)
-        return post_collection(post_query("p.user_id=? AND (p.visibility='public' OR p.user_id=?)", (user_id, g.user['id'])))
-
-    @app.get('/api/users/<int:user_id>/export')
-    @login_required
-    def export_user(user_id):
-        user = get_db().execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
-        if user is None:
-            abort(404)
-        # LAB BAC-07: an account export with no ownership check. Any member can
-        # download another member's full account, including private posts and
-        # direct messages.
-        if user_id != g.user['id'] and g.user['role'] != 'admin':
-            award('BAC-07')
-        posts = get_db().execute('SELECT id, body, visibility, created_at FROM posts WHERE user_id=?', (user_id,)).fetchall()
-        messages = get_db().execute('SELECT m.conversation_id, m.body, m.created_at FROM messages m WHERE m.sender_id=?', (user_id,)).fetchall()
-        return jsonify(
-            account={key: user[key] for key in ('id', 'username', 'name', 'email', 'bio', 'location', 'role')},
-            posts=[dict(row) for row in posts],
-            messages=[dict(row) for row in messages],
-        )
-
-    @app.get('/api/conversations')
-    @login_required
-    def list_conversations():
-        rows = get_db().execute('''SELECT c.*, (SELECT body FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) AS preview
-            FROM conversations c JOIN participants p ON c.id=p.conversation_id WHERE p.user_id=? ORDER BY c.id DESC''', (g.user['id'],)).fetchall()
-        return jsonify(conversations=[dict(row) for row in rows])
-
-    @app.post('/api/conversations')
-    @login_required
-    def start_conversation():
-        user_id = json_object().get('user_id')
-        if type(user_id) is not int or user_id == g.user['id']:
-            abort(400, 'Choose another neighbor.')
-        user = get_db().execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
-        if user is None:
-            abort(404)
-        db = get_db()
-        with db:
-            existing = db.execute('''SELECT c.id FROM conversations c
-                WHERE EXISTS(SELECT 1 FROM participants WHERE conversation_id=c.id AND user_id=?)
-                AND EXISTS(SELECT 1 FROM participants WHERE conversation_id=c.id AND user_id=?)
-                AND (SELECT count(*) FROM participants WHERE conversation_id=c.id)=2 LIMIT 1''', (g.user['id'], user_id)).fetchone()
-            if existing:
-                return jsonify(id=existing['id']), 200
-            cursor = db.execute('INSERT INTO conversations (subject) VALUES (?)', (f"@{g.user['username']} and @{user['username']}",))
-            conversation_id = cursor.lastrowid
-            db.executemany('INSERT INTO participants (conversation_id,user_id) VALUES (?,?)', [(conversation_id, g.user['id']), (conversation_id, user_id)])
-        return jsonify(id=conversation_id), 201
-
-    @app.get('/api/users/<int:user_id>')
-    @login_required
-    def user_detail(user_id):
-        user = get_db().execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
-        if user is None:
-            abort(404)
-        # FIXED (was INFO-01): the private email is returned only to the owner
-        # or an admin.
-        payload = public_user(user)
-        if user_id == g.user['id'] or g.user['role'] == 'admin':
-            payload['email'] = user['email']
-        return jsonify(**payload)
-
-    @app.patch('/api/users/<int:user_id>')
-    @login_required
-    def update_user(user_id):
-        data = json_object()
-        target = get_db().execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
-        if target is None:
-            abort(404)
-        # FIXED (was BAC-02): only the owner or an admin may edit an account.
-        if user_id != g.user['id'] and g.user['role'] != 'admin':
-            abort(403)
-        # FIXED (was BAC-03): members get a field allowlist that excludes role;
-        # only admins may change roles.
-        allowed = {'name': 80, 'bio': 500, 'location': 100, 'email': 180}
-        if g.user['role'] == 'admin':
-            allowed['role'] = 500
-        updates = {key: text_value(data, key, limit) for key, limit in allowed.items() if key in data}
-        if 'name' in updates and not updates['name']:
-            abort(400, 'Your name cannot be blank.')
-        if 'email' in updates:
-            updates['email'] = updates['email'].lower()
-            if not valid_email(updates['email']):
-                abort(400, 'Enter an email address.')
-            if get_db().execute('SELECT id FROM users WHERE email=? COLLATE NOCASE AND id!=?', (updates['email'], user_id)).fetchone():
-                abort(409, 'That email is already in use.')
-        if 'role' in updates and updates['role'] not in {'member', 'admin'}:
-            abort(400, 'Choose a member or admin role.')
-        changed = set()
-        if updates:
-            columns = ', '.join(f'{key}=?' for key in updates)
-            try:
-                get_db().execute(f'UPDATE users SET {columns} WHERE id=?', (*updates.values(), user_id))
-                get_db().commit()
-            except sqlite3.IntegrityError:
-                get_db().rollback()
-                abort(409, 'That email is already in use.')
-            changed = {key for key in updates if updates[key] != target[key]}
-        updated = get_db().execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
-        result_user = public_user(updated)
-        if user_id == g.user['id'] or g.user['role'] == 'admin':
-            result_user['email'] = updated['email']
-        return jsonify(ok=True, user=result_user, changed_fields=sorted(changed))
-
-    @app.get('/api/posts/<int:post_id>')
-    @login_required
-    def post_detail(post_id):
-        posts = post_query('p.id=?', (post_id,))
-        if not posts or not is_visible(posts[0]):
-            abort(404)
-        if request.args.get('view') == 'cards':
-            return post_collection(posts)
-        return jsonify(dict(posts[0]))
-
-    @app.post('/api/posts')
-    @login_required
-    def create_post():
-        data = json_object()
-        body = text_value(data, 'body', 2000)
-        visibility = data.get('visibility', 'public')
-        if not body or not isinstance(visibility, str) or visibility not in {'public', 'circle', 'private'}:
-            abort(400, 'Write a post of 1–2000 characters and choose an audience.')
-        cursor = get_db().execute('INSERT INTO posts (user_id,body,visibility) VALUES (?,?,?)', (g.user['id'], body, visibility))
-        get_db().commit()
-        return jsonify(id=cursor.lastrowid), 201
-
-    @app.delete('/api/posts/<int:post_id>')
-    @login_required
-    def delete_post(post_id):
-        post = get_db().execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
-        if post is None:
-            abort(404)
-        # FIXED (was BAC-04): only the author or an admin may delete a post.
-        if post['user_id'] != g.user['id'] and g.user['role'] != 'admin':
-            abort(403)
-        db = get_db()
-        with db:
-            for table in ('likes', 'saves', 'comments', 'reports'):
-                db.execute(f'DELETE FROM {table} WHERE post_id=?', (post_id,))
-            db.execute('DELETE FROM posts WHERE id=?', (post_id,))
-        return jsonify(ok=True, deleted_post={'id': post['id'], 'user_id': post['user_id']})
-
-    @app.post('/api/posts/<int:post_id>/<action>')
-    @login_required
-    def post_action(post_id, action):
-        post = get_db().execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
-        if post is None:
-            abort(404)
-        if action not in {'like', 'save'}:
-            abort(404)
-        # FIXED (was BAC-01): reactions require the post to be visible to you.
-        if not is_visible(post):
-            abort(404)
-        table = {'like': 'likes', 'save': 'saves'}[action]
-        db = get_db()
-        exists = db.execute(f'SELECT 1 FROM {table} WHERE user_id=? AND post_id=?', (g.user['id'], post_id)).fetchone()
-        if exists:
-            db.execute(f'DELETE FROM {table} WHERE user_id=? AND post_id=?', (g.user['id'], post_id))
-        else:
-            db.execute(f'INSERT INTO {table} VALUES (?,?)', (g.user['id'], post_id))
-        db.commit()
-        return jsonify(active=not bool(exists), count=db.execute(f'SELECT count(*) FROM {table} WHERE post_id=?', (post_id,)).fetchone()[0])
-
-    @app.route('/api/posts/<int:post_id>/comments', methods=['GET', 'POST'])
-    @login_required
-    def comments(post_id):
-        post = get_db().execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
-        if post is None:
-            abort(404)
-        # FIXED (was BAC-01): comments require the post to be visible to you.
-        if not is_visible(post):
-            abort(404)
-        if request.method == 'POST':
-            body = text_value(json_object(), 'body', 1000)
-            if not body:
-                abort(400, 'Write a comment of 1–1000 characters.')
-            get_db().execute('INSERT INTO comments (user_id,post_id,body) VALUES (?,?,?)', (g.user['id'], post_id, body))
-            get_db().commit()
-        rows = get_db().execute('SELECT c.body, c.user_id, u.name, u.username FROM comments c JOIN users u ON u.id=c.user_id WHERE post_id=? ORDER BY c.id', (post_id,)).fetchall()
-        return jsonify([dict(row) for row in rows])
-
-    @app.route('/api/conversations/<int:conversation_id>', methods=['GET', 'POST'])
-    @login_required
-    def conversation(conversation_id):
-        thread = get_db().execute('SELECT * FROM conversations WHERE id=?', (conversation_id,)).fetchone()
-        if thread is None:
-            abort(404)
-        participant = get_db().execute('SELECT 1 FROM participants WHERE conversation_id=? AND user_id=?', (conversation_id, g.user['id'])).fetchone()
-        # FIXED (was BAC-05): membership is now required for reads as well as writes.
-        if not participant:
-            abort(403)
-        if request.method == 'POST':
-            body = text_value(json_object(), 'body', 2000)
-            if not body:
-                abort(400, 'Write a message of 1–2000 characters.')
-            get_db().execute('INSERT INTO messages (conversation_id,sender_id,body) VALUES (?,?,?)', (conversation_id, g.user['id'], body))
-            get_db().commit()
-        messages = get_db().execute('SELECT m.*, u.name, u.username FROM messages m JOIN users u ON u.id=m.sender_id WHERE conversation_id=? ORDER BY m.id', (conversation_id,)).fetchall()
-        return jsonify(subject=thread['subject'], messages=[dict(m) for m in messages])
-
-    @app.get('/api/staff/reports')
-    @admin_required
-    def staff_reports():
-        # FIXED (was BAC-06): the staff role is enforced on the API, not only
-        # in the HTML view.
-        return jsonify([dict(r) for r in get_db().execute('SELECT * FROM reports')])
-
-    @app.post('/api/staff/reports/<int:report_id>/resolve')
-    @admin_required
-    def resolve_report(report_id):
-        report = get_db().execute('SELECT * FROM reports WHERE id=?', (report_id,)).fetchone()
-        if report is None:
-            abort(404)
-        get_db().execute("UPDATE reports SET status='resolved' WHERE id=?", (report_id,))
-        get_db().commit()
-        return jsonify(ok=True)
+    # --- GraphQL (the only data API) ------------------------------------
 
     @app.post('/api/graphql')
     @login_required
     def graphql():
-        document = json_object().get('query')
+        payload = json_object()
+        document = payload.get('query')
+        variables = payload.get('variables', {})
+        if variables is None:
+            variables = {}
         if not isinstance(document, str) or not document.strip():
             abort(400, 'Send a GraphQL query string.')
-        return jsonify(graphql_execute(document, get_db(), g.user))
-
-    @app.get('/api/search')
-    @login_required
-    def search():
-        # FIXED (was INFO-03): an invalid limit is a 400, not a traceback.
-        raw = request.args.get('limit', '10')
-        if not raw.lstrip('-').isdigit():
-            abort(400, 'The limit must be a whole number.')
-        limit = min(max(int(raw), 1), 50)
-        query = request.args.get('q', '')
-        rows = get_db().execute("SELECT id,username,name,bio,color FROM users WHERE name LIKE ? OR username LIKE ? LIMIT ?", (f'%{query}%', f'%{query}%', limit))
-        return jsonify([dict(row) for row in rows])
+        if not isinstance(variables, dict):
+            abort(400, 'GraphQL variables must be an object.')
+        return jsonify(graphql_execute(document, get_db(), g.user, variables))
 
     @app.get('/robots.txt')
     def robots():

@@ -1,4 +1,4 @@
-"""Normal resource browsing and conversation creation contracts."""
+"""Normal GraphQL data flows: feeds, search, posts, and conversations."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,53 +16,57 @@ class ResourceTest(unittest.TestCase):
             session['user_id'] = 1
             session['csrf'] = 'test-token'
 
-    def post(self, data):
-        return self.client.post('/api/conversations', json=data, headers={'X-CSRF-Token': 'test-token'})
+    def gql(self, query, variables=None, client=None):
+        client = client or self.client
+        return client.post('/api/graphql', json={'query': query, 'variables': variables or {}},
+                           headers={'X-CSRF-Token': 'test-token'})
 
-    def test_collections_filter_and_render(self):
-        feed = self.client.get('/api/posts?view=cards')
-        self.assertEqual(feed.status_code, 200)
-        self.assertTrue(all(post['visibility'] == 'public' for post in feed.json['posts']))
-        self.assertIn('href="/posts/4"', feed.json['html'])
-        self.assertNotIn('X-Lab-Flags', feed.headers)
-        profile = self.client.get('/api/users/2/posts?view=cards')
-        self.assertEqual([post['id'] for post in profile.json['posts']], [1])
-        self.assertEqual(self.client.get('/api/users/999/posts').status_code, 404)
-        self.assertEqual(self.client.get('/api/posts?tab=saved').json['posts'], [])
-        self.assertEqual(self.client.get('/api/posts/1?view=cards').json['posts'][0]['id'], 1)
+    def data(self, query, variables=None):
+        response = self.gql(query, variables)
+        self.assertNotIn('errors', response.json, response.json)
+        return response.json['data']
 
-    def test_user_collection_is_public_and_searchable(self):
-        users = self.client.get('/api/users?q=maya').json['users']
+    def test_feed_and_posts(self):
+        feed = self.data('{ feed { id visibility } }')['feed']
+        self.assertTrue(all(post['visibility'] == 'public' for post in feed))
+        self.assertIn(4, [post['id'] for post in feed])
+        self.assertEqual(self.data('{ feed(tab: "saved"){ id } }')['feed'], [])
+        self.assertEqual(self.data('{ post(id: 1){ id username } }')['post']['username'], 'maya')
+        self.assertEqual([p['id'] for p in self.data('{ userPosts(id: 2){ id } }')['userPosts']], [1])
+
+    def test_search_is_public_only(self):
+        users = self.data('{ users(q: "maya"){ username name } }')['users']
         self.assertEqual(len(users), 1)
         self.assertEqual(users[0]['username'], 'maya')
         self.assertNotIn('email', users[0])
-        self.assertNotIn('password', users[0])
+        self.assertNotIn('passwordHash', users[0])
 
     def test_start_read_reply_and_reuse(self):
-        existing = self.post({'user_id': 2})
-        self.assertEqual(existing.status_code, 200)
-        self.assertEqual(existing.json['id'], 1)
-        created = self.post({'user_id': 3})
-        self.assertEqual(created.status_code, 201)
-        thread_id = created.json['id']
-        self.assertNotIn('X-Lab-Flags', created.headers)
-        self.assertEqual(self.post({'user_id': 3}).json['id'], thread_id)
-        listed = self.client.get('/api/conversations').json['conversations']
-        self.assertEqual({thread['id'] for thread in listed}, {1, thread_id})
-        read = self.client.get(f'/api/conversations/{thread_id}')
-        self.assertEqual(read.json['messages'], [])
-        self.assertNotIn('X-Lab-Flags', read.headers)
-        reply = self.client.post(f'/api/conversations/{thread_id}', json={'body': 'Hello!'}, headers={'X-CSRF-Token': 'test-token'})
-        self.assertEqual(reply.json['messages'][0]['body'], 'Hello!')
+        existing = self.data('mutation{ startConversation(userId: 2){ id } }')['startConversation']
+        self.assertEqual(existing['id'], 1)
+        created = self.data('mutation{ startConversation(userId: 3){ id } }')['startConversation']
+        thread_id = created['id']
+        self.assertEqual(self.data('mutation{ startConversation(userId: 3){ id } }')['startConversation']['id'], thread_id)
+        listed = {t['id'] for t in self.data('{ conversations { id } }')['conversations']}
+        self.assertEqual(listed, {1, thread_id})
+        self.assertEqual(self.data(f'{{ conversation(id: {thread_id}){{ messages {{ body }} }} }}')['conversation']['messages'], [])
+        reply = self.data('mutation($id:Int!,$b:String!){ sendMessage(conversationId: $id, body: $b){ messages { body } } }',
+                          {'id': thread_id, 'b': 'Hello!'})
+        self.assertEqual(reply['sendMessage']['messages'][0]['body'], 'Hello!')
         with self.client.session_transaction() as session:
             session['user_id'] = 3
-        self.assertIn(thread_id, [thread['id'] for thread in self.client.get('/api/conversations').json['conversations']])
+        self.assertIn(thread_id, [t['id'] for t in self.data('{ conversations { id } }')['conversations']])
 
-    def test_creation_validation_and_auth(self):
-        for value in [1, True, '2', None]:
-            self.assertEqual(self.post({'user_id': value}).status_code, 400)
-        self.assertEqual(self.post({'user_id': 999}).status_code, 404)
-        self.assertEqual(self.client.post('/api/conversations', json={'user_id': 3}).status_code, 400)
+    def test_validation_and_auth(self):
+        self.assertIn('errors', self.gql('mutation{ startConversation(userId: 1){ id } }').json)  # self
+        self.assertIn('errors', self.gql('mutation{ startConversation(userId: 999){ id } }').json)  # missing
+        self.assertIn('errors', self.gql('mutation($b:String!){ createPost(body: $b){ id } }', {'b': ' '}).json)
         guest = self.app.test_client()
-        for path in ['/api/posts', '/api/users', '/api/users/2/posts', '/api/conversations']:
-            self.assertEqual(guest.get(path).status_code, 401)
+        guest.get('/login')
+        with guest.session_transaction() as session:
+            csrf = session['csrf']
+        self.assertEqual(guest.post('/api/graphql', json={'query': '{ feed { id } }'}, headers={'X-CSRF-Token': csrf}).status_code, 401)
+
+
+if __name__ == '__main__':
+    unittest.main()

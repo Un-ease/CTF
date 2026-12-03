@@ -5,15 +5,17 @@ const $$ = (selector, scope = document) => [...scope.querySelectorAll(selector)]
 window.addEventListener('pageshow', event => {
   if (event.persisted && document.body.dataset.userId) location.reload();
 });
-// Keep stored UTC timestamps accurate, but display them in the reader’s locale.
-$$('time[datetime]').forEach(time => {
-  const date = new Date(time.dateTime);
-  if (Number.isNaN(date.getTime())) return;
-  time.textContent = new Intl.DateTimeFormat(undefined, {
-    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
-  }).format(date);
-  time.title = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'long' }).format(date);
-});
+function formatTimes(scope = document) {
+  $$('time[datetime]', scope).forEach(time => {
+    const date = new Date(time.dateTime);
+    if (Number.isNaN(date.getTime())) return;
+    time.textContent = new Intl.DateTimeFormat(undefined, {
+      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    }).format(date);
+    time.title = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'long' }).format(date);
+  });
+}
+formatTimes();
 let toastTimer;
 function toast(message) {
   const el = $('#toast');
@@ -37,11 +39,13 @@ function showLabFlags(header) {
   });
   notice.hidden = !list.children.length;
 }
-async function api(path, method = 'GET', data, { announceFlags = true } = {}) {
-  const response = await fetch(path, {
-    method,
+// GraphQL is the only data API. User-supplied text travels as variables, never
+// embedded in the query string.
+async function gql(query, variables = {}, { announceFlags = true } = {}) {
+  const response = await fetch('/api/graphql', {
+    method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': $('meta[name="csrf-token"]').content },
-    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+    body: JSON.stringify({ query, variables }),
   });
   const result = await response.json().catch(() => ({}));
   if (announceFlags) showLabFlags(response.headers.get('X-Lab-Flags'));
@@ -49,6 +53,19 @@ async function api(path, method = 'GET', data, { announceFlags = true } = {}) {
     location.assign('/login');
     throw new Error('Your session ended. Sign in again.');
   }
+  if (result.errors && result.errors.length) throw new Error(result.errors[0].message);
+  if (!response.ok) throw new Error('Couldn’t finish that. Refresh and try again.');
+  return result.data || {};
+}
+// Plain REST, used only for the authentication endpoints (2FA toggle).
+async function api(path, method = 'GET', data) {
+  const response = await fetch(path, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': $('meta[name="csrf-token"]').content },
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (response.status === 401) { location.assign('/login'); throw new Error('Your session ended. Sign in again.'); }
   if (!response.ok) throw new Error(result.error || 'Couldn’t finish that. Refresh and try again.');
   return result;
 }
@@ -74,14 +91,17 @@ function onForm(selector, handler) {
   });
 }
 onForm('#compose-form', async (form, data) => {
-  await api('/api/posts', 'POST', data);
+  await gql('mutation($body:String!,$visibility:String!){ createPost(body:$body, visibility:$visibility){ id } }',
+    { body: data.body, visibility: data.visibility });
   // Non-public posts belong on your own profile, not in the public feed.
   if (data.visibility !== 'public') location.href = '/people/' + document.querySelector('.account small').textContent.slice(1);
   else location.reload();
 });
 onForm('#settings-form', async (form, data) => {
-  const result = await api(`/api/users/${form.dataset.id}`, 'PATCH', data);
-  const user = result.user;
+  const result = await gql(
+    'mutation($id:Int!,$name:String!,$bio:String!,$location:String!,$email:String!){ updateUser(id:$id, name:$name, bio:$bio, location:$location, email:$email){ id username name bio location email } }',
+    { id: Number(form.dataset.id), name: data.name, bio: data.bio, location: data.location, email: data.email });
+  const user = result.updateUser;
   if (!user || !Number.isInteger(user.id)) {
     throw new Error('The server did not identify the updated account. Refresh to verify your changes.');
   }
@@ -89,7 +109,6 @@ onForm('#settings-form', async (form, data) => {
     toast(`Changes saved to @${user.username} (account #${user.id}), not your signed-in account.`);
     return;
   }
-  // Apply server-confirmed values, not the submitted form or another user's response.
   ['name', 'bio', 'location', 'email'].forEach(key => {
     if (typeof user[key] === 'string') form.elements.namedItem(key).value = user[key];
   });
@@ -100,9 +119,7 @@ onForm('#settings-form', async (form, data) => {
     avatar.textContent = initials;
   });
   $('.top-avatar')?.setAttribute('aria-label', `Your profile: ${user.name}`);
-  toast(result.changed_fields?.length
-    ? `Changes saved for @${user.username} (account #${user.id}).`
-    : `No changes to save for @${user.username} (account #${user.id}).`);
+  toast(`Changes saved for @${user.username} (account #${user.id}).`);
 });
 function authorLabel(author) {
   return author.username ? `${author.name} · @${author.username}` : author.name;
@@ -111,11 +128,13 @@ function bindPostActions(scope = document) {
 $$('[data-action]', scope).forEach(button => button.addEventListener('click', async () => {
   button.disabled = true;
   try {
-    const result = await api(`/api/posts/${button.dataset.id}/${button.dataset.action}`, 'POST', {});
-    button.classList.toggle('selected', result.active);
-    button.setAttribute('aria-pressed', String(result.active));
-    if (button.dataset.action === 'like') $('span', button).textContent = result.count;
-    else toast(result.active ? 'Saved for another day.' : 'Removed from saved posts.');
+    const result = await gql('mutation($id:Int!,$action:String!){ toggleReaction(postId:$id, action:$action){ active count } }',
+      { id: Number(button.dataset.id), action: button.dataset.action });
+    const reaction = result.toggleReaction;
+    button.classList.toggle('selected', reaction.active);
+    button.setAttribute('aria-pressed', String(reaction.active));
+    if (button.dataset.action === 'like') $('span', button).textContent = reaction.count;
+    else toast(reaction.active ? 'Saved for another day.' : 'Removed from saved posts.');
   } catch (error) { toast(error.message); }
   finally { button.disabled = false; }
 }));
@@ -134,14 +153,19 @@ function drawComments(panel, comments) {
 $$('.show-comments', scope).forEach(button => button.addEventListener('click', async () => {
   const panel = $(`[data-comments="${button.dataset.id}"]`);
   if (!panel.hidden) { panel.hidden = true; return; }
-  try { drawComments(panel, await api(`/api/posts/${button.dataset.id}/comments`)); panel.hidden = false; }
+  try {
+    const result = await gql('query($id:Int!){ comments(postId:$id){ body userId name username } }', { id: Number(button.dataset.id) });
+    drawComments(panel, result.comments); panel.hidden = false;
+  }
   catch (error) { toast(error.message); }
 }));
 $$('.comment-form', scope).forEach(form => form.addEventListener('submit', async event => {
   event.preventDefault();
   const button = $('button', form); button.disabled = true;
   try {
-    const comments = await api(`/api/posts/${form.dataset.id}/comments`, 'POST', Object.fromEntries(new FormData(form)));
+    const result = await gql('mutation($id:Int!,$body:String!){ addComment(postId:$id, body:$body){ body userId name username } }',
+      { id: Number(form.dataset.id), body: Object.fromEntries(new FormData(form)).body });
+    const comments = result.addComment;
     drawComments(form.parentElement, comments); form.reset();
     const count = $(`.show-comments[data-id="${form.dataset.id}"] > span`);
     count.textContent = `${comments.length} ${comments.length === 1 ? 'comment' : 'comments'}`;
@@ -152,8 +176,8 @@ $$('.delete-post', scope).forEach(button => button.addEventListener('click', asy
   if (!confirm('Delete this post? This can’t be undone.')) return;
   button.disabled = true;
   try {
-    const result = await api(`/api/posts/${button.dataset.id}`, 'DELETE');
-    const id = result.deleted_post?.id;
+    const result = await gql('mutation($id:Int!){ deletePost(id:$id){ id } }', { id: Number(button.dataset.id) });
+    const id = result.deletePost?.id;
     if (!Number.isInteger(id)) throw new Error('The server did not identify the deleted post. Refresh to verify.');
     $(`#post-${id}`)?.remove();
     toast(`Post #${id} deleted.`);
@@ -169,7 +193,8 @@ async function loadConversation(id) {
   activeConversation = undefined;
   $('#conversation-content').hidden = true;
   $('#conversation-empty').hidden = false;
-  const thread = await api(`/api/conversations/${id}`);
+  const result = await gql('query($id:Int!){ conversation(id:$id){ subject messages { body senderId name username } } }', { id: Number(id) });
+  const thread = result.conversation;
   if (requestId !== conversationRequest) return;
   activeConversation = id;
   $('#conversation-empty').hidden = true;
@@ -192,15 +217,15 @@ $('.thread-list')?.addEventListener('click', event => {
 onForm('#message-form', async (form, data) => {
   const id = activeConversation;
   if (id === undefined) return;
-  await api(`/api/conversations/${id}`, 'POST', data);
+  await gql('mutation($id:Int!,$body:String!){ sendMessage(conversationId:$id, body:$body){ id } }', { id: Number(id), body: data.body });
   if (activeConversation === id) {
     form.reset();
     await loadConversation(id);
   }
 });
-onForm('#search-form', async (form) => {
+onForm('#search-form', async () => {
   const results = $('#search-results');
-  const { users } = await api('/api/users?q=' + encodeURIComponent($('#search').value));
+  const { users } = await gql('query($q:String!){ users(q:$q){ username name } }', { q: $('#search').value });
   results.replaceChildren();
   users.forEach(user => {
     const link = document.createElement('a'); link.href = '/people/' + encodeURIComponent(user.username);
@@ -212,74 +237,21 @@ onForm('#search-form', async (form) => {
 document.addEventListener('click', event => { if (!event.target.closest('.search') && $('#search-results')) $('#search-results').hidden = true; });
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && $('#search-results')) $('#search-results').hidden = true; });
 
-function neighborLink(user) {
-  const link = document.createElement('a');
-  link.className = 'suggestion';
-  link.href = '/people/' + encodeURIComponent(user.username);
-  const label = document.createElement('strong'); label.textContent = user.name;
-  const detail = document.createElement('small'); detail.textContent = '@' + user.username;
-  const info = document.createElement('div'); info.append(label, detail); link.append(info);
-  return link;
-}
-async function loadPageResources() {
-  const posts = $('[data-post-source]');
-  const profile = $('[data-profile-id]');
-  const jobs = [];
-  if (posts) jobs.push((async () => {
-    posts.setAttribute('aria-busy', 'true');
-    try {
-      const result = await api(posts.dataset.postSource);
-      // This fragment is rendered and escaped by our own Jinja templates.
-      posts.innerHTML = result.html;
-      bindPostActions(posts);
-      $$('time[datetime]', posts).forEach(time => {
-        const date = new Date(time.dateTime);
-        if (!Number.isNaN(date.getTime())) time.textContent = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}).format(date);
-      });
-    } finally { posts.removeAttribute('aria-busy'); }
-  })());
-  if (profile) jobs.push((async () => {
-    // Passive profile browsing must not announce the disclosure exercise.
-    // Keep the real response (including leaked email and flags) inspectable.
-    const user = await api('/api/users/' + profile.dataset.profileId, 'GET', undefined, { announceFlags: false });
-    $('[data-profile-name]', profile).textContent = user.name;
-    $('[data-profile-location]', profile).textContent = `@${user.username} · ${user.location}`;
-    $('[data-profile-bio]', profile).textContent = user.bio;
-  })());
-  if ($('#neighbor-list')) jobs.push((async () => {
-    const { users } = await api('/api/users');
-    $('#neighbor-list').replaceChildren(...users.filter(user => user.id !== Number(document.body.dataset.userId)).slice(0, 3).map(neighborLink));
-  })());
-  if ($('.thread-list')) jobs.push((async () => {
-    const { conversations } = await api('/api/conversations');
-    const list = $('.thread-list');
-    $$('.thread, .muted', list).forEach(el => el.remove());
-    conversations.forEach(thread => {
-      const button = document.createElement('button'); button.className = 'thread'; button.dataset.id = thread.id;
-      const info = document.createElement('div');
-      const title = document.createElement('strong'); title.textContent = thread.subject;
-      const preview = document.createElement('small'); preview.textContent = thread.preview || 'Say hello.';
-      info.append(title, preview); button.append(info); list.append(button);
-    });
-    if (!conversations.length) {
-      const empty = document.createElement('p'); empty.className = 'muted'; empty.textContent = 'Visit a neighbor’s profile to start a conversation.'; list.append(empty);
-    }
-    const id = new URLSearchParams(location.search).get('conversation');
-    if (id && conversations.some(thread => String(thread.id) === id)) await loadConversation(id);
-  })());
-  const results = await Promise.allSettled(jobs);
-  results.filter(result => result.status === 'rejected').forEach(result => toast(result.reason.message));
-}
 $('#start-message')?.addEventListener('click', async event => {
   const button = event.currentTarget; button.disabled = true;
   try {
-    const thread = await api('/api/conversations', 'POST', {user_id: Number(button.dataset.userId)});
-    location.assign('/messages?conversation=' + thread.id);
+    const result = await gql('mutation($id:Int!){ startConversation(userId:$id){ id } }', { id: Number(button.dataset.userId) });
+    location.assign('/messages?conversation=' + result.startConversation.id);
   } catch (error) { toast(error.message); button.disabled = false; }
 });
-loadPageResources();
+// Open a conversation linked by ?conversation= on the messages page.
+(function openDeepLinkedConversation() {
+  if (!$('.thread-list')) return;
+  const id = new URLSearchParams(location.search).get('conversation');
+  if (id && $(`.thread[data-id="${id}"]`)) loadConversation(id).catch(error => toast(error.message));
+})();
 $$('.resolve-report').forEach(button => button.addEventListener('click', async () => {
-  try { await api(`/api/staff/reports/${button.dataset.id}/resolve`, 'POST', {}); location.reload(); }
+  try { await gql('mutation($id:Int!){ resolveReport(id:$id){ id } }', { id: Number(button.dataset.id) }); location.reload(); }
   catch (error) { toast(error.message); }
 }));
 onForm('#twofa-form', async form => {

@@ -5,8 +5,8 @@ Your instructor will give you the lab URL and an account. Test **only that lab**
 This edition has **7 discovery flags**, formatted as `COMMON{...}`, across three themes:
 
 - **Broken authentication / two-step verification** (3 flags)
-- **Object-level authorization** on the account export (1 flag)
-- **An insecure GraphQL API** (3 flags)
+- **Object-level authorization** on the GraphQL account export (1 flag)
+- **An insecure GraphQL API** (3 flags) — GraphQL is the app's only data API
 
 > The nine flaws from the earlier edition (profile email leak, exposed backup, traceback, hidden-post reads, profile/role editing, post deletion, private messages, staff API) have been **fixed**. They are now the secure baseline. You can confirm they return `403`/`404`/filtered responses, but they no longer award flags — the new material is where the bugs live.
 
@@ -23,8 +23,10 @@ The banner shows discoveries from the current page; it is **not a saved scoreboa
 ## Where to look
 
 - **Two-step verification.** Turn it on under **Settings**, then sign out and back in. Watch what the server lets you reach, and how it treats the 6-digit code. There is also a **Forgot your password?** link on the sign-in page.
-- **Account export.** The app can export an account's data. Look at which account it actually exports.
-- **GraphQL.** There is a developer API at `POST /api/graphql` that takes `{"query": "..."}`. Ask it what it can do, then ask it for things you should not be able to see or change.
+- **GraphQL is the whole data API.** Everything the app loads or changes goes through `POST /api/graphql` — it takes `{"query": "...", "variables": {...}}`. Open the Network tab and watch the app talk to it. Then ask it what it can do (introspection), and ask it for things you should not be able to see or change.
+- **Account export.** One of the GraphQL queries exports an account's full data. Look at which account id it actually lets you export.
+
+Only `/login`, the 2FA step, and the password-reset flow are still plain REST. The old REST data endpoints (`/api/posts`, `/api/users/<id>`, …) are gone.
 
 ## What to submit
 

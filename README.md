@@ -100,11 +100,11 @@ Share [`STUDENT.md`](STUDENT.md) as the learner handout. The private flag answer
 
 ## Browsing APIs
 
-Normal browsing fetches `/api/posts` (or `?tab=saved`), `/api/users?q=...`, `/api/users/:id`, `/api/users/:id/posts`, `/api/posts/:id`, and `/api/conversations`. Collection responses use `posts`, `users`, or `conversations` arrays. The existing single-user and single-post response shapes remain unchanged. The post UI requests `?view=cards`, which adds a Jinja-escaped HTML fragment alongside the post data; initial server-rendered cards remain as a fallback if that request fails.
+GraphQL at `POST /api/graphql` is the only data API. Queries provide `feed`, `post`, `userPosts`, `users`, `comments`, `conversations`, and `conversation`; mutations provide posts, reactions, comments, messaging, profile edits, exports, and staff actions. Authentication remains REST (`/login`, `/api/2fa/*`, and `/api/password/*`).
 
-Every post has an Open post link, including your own posts on profile timelines. Click **Message** on another profile to create or reopen a two-person conversation via `POST /api/conversations` with `{"user_id": 2}` (session CSRF header required), then read/reply through `/api/conversations/:id`. No database reset or schema migration is needed.
+Every post has an Open post link, including profile timelines. Click **Message** on another profile to create or reopen a two-person conversation through the `startConversation` mutation.
 
-User collections exclude email/password fields. The GraphQL API is the intentionally insecure v2 surface: introspection exposes its private fields, and selected private fields on another account can be queried through `user(id: ...)` or `users`. Passive profile loading does not automatically display a discovery banner. Conversation lists only contain your threads. The old unauthorized direct-read exercise is fixed.
+**GraphQL at `POST /api/graphql` is the only data API**; the REST data endpoints were removed in v2 (authentication stays REST). Its `user`/`users`/`updateUser` resolvers, introspection, and `export` are the intentionally insecure surfaces (API-01/02/03, BAC-07); every other resolver (`post`, `comments`, `conversation`, `deletePost`, `staffReports`, …) enforces the secure baseline. Conversation lists only contain your threads. The old unauthorized direct-read exercises are fixed.
 
 ## Identity and shared lab data
 
@@ -112,7 +112,7 @@ User collections exclude email/password fields. The GraphQL API is the intention
 
 Profile PATCH responses include the actual updated `user` and `changed_fields`. The UI only refreshes the signed-in identity when the returned target matches it; it explicitly warns when a different account was changed. Owner update responses also return the saved email, but another account's update response does not add a new email leak. Display-name changes never change usernames or account IDs.
 
-Use one instance per student/group. Profile edits, role changes, password resets, 2FA enrollment, and deletions persist and can affect other learners sharing an instance. If you escalate your account to admin (via the GraphQL mutation exercise), use a fresh member account or change your role back to `member` before testing other exercises; do not reset shared lab data. Successful deletes identify the actual target in `deleted_post` so an intercepted request does not remove the wrong card from the UI. Code updates do not restore altered names or roles. The Python entry point and container deployment use separate databases by default; make sure you are inspecting the same instance. Existing databases receive the v2 user-column migration automatically; reset only when you intentionally want to destroy lab data.
+Use one instance per student/group. Profile edits, role changes, password resets, 2FA enrollment, and deletions persist and can affect other learners sharing an instance. If you escalate your account to admin (via the GraphQL `updateUser` exercise), use a fresh member account or change your role back to `member` before testing other exercises; do not reset shared lab data. The `deletePost` mutation returns the deleted post id so the UI removes the right card. Code updates do not restore altered names or roles. The Python entry point and container deployment use separate databases by default; make sure you are inspecting the same instance. Existing databases receive the v2 user-column migration automatically; reset only when you intentionally want to destroy lab data.
 
 ## Verify
 
